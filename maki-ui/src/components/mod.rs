@@ -623,6 +623,7 @@ pub(crate) fn test_model() -> maki_providers::Model {
         turn_output_tokens: None,
         sources: FactSources::default(),
         context_window: TEST_CONTEXT_WINDOW,
+        max_image_bytes: maki_config::DEFAULT_MAX_REQUEST_IMAGE_BYTES,
         thinking_fields: None,
     }
 }

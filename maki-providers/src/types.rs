@@ -224,6 +224,8 @@ pub const IMAGE_UNUSABLE_NOTE: &str = "[image omitted: the image could not be de
 pub const IMAGE_EVICTED_NOTE: &str = "[image omitted: too many images in this conversation]";
 /// See [`refuse_sent_images`].
 const IMAGE_REFUSED_NOTE: &str = "[image omitted: the server refused a request carrying it]";
+/// Past the request's image byte budget the oldest pixels give way too.
+pub const IMAGE_BUDGET_NOTE: &str = "[image omitted: too much image data in this conversation]";
 /// Stands in for the text of a message that carries only images, both in model
 /// context and in the transcript. One const so the two can never drift apart.
 pub const IMAGE_PLACEHOLDER: &str = "[image]";
@@ -360,21 +362,40 @@ pub fn forgive_refused_images(model: &Model, messages: &[Message]) -> usize {
 /// images the model's server refused (see [`refuse_sent_images`]). For the
 /// rest, oversized payloads are rewritten to fit provider limits, because one
 /// image a provider refuses would otherwise fail every later request in the
-/// session too.
+/// session too, and past the request's image byte budget the oldest pixels
+/// give way as well.
 pub async fn adapt_images_for_model<'a>(
     model: &Model,
     messages: &'a [Message],
 ) -> Cow<'a, [Message]> {
+    adapt_images_within(model, messages, model.max_image_bytes).await
+}
+
+/// The explicit budget lets tests exercise it with a handful of tiny images.
+async fn adapt_images_within<'a>(
+    model: &Model,
+    messages: &'a [Message],
+    max_image_bytes: usize,
+) -> Cow<'a, [Message]> {
     let note = |text: &str| ContentBlock::Text { text: text.into() };
     let mut edits: Vec<(usize, usize, ContentBlock)> = Vec::new();
+    // Only carried images spend the budget, spent on their final encoding.
+    let mut budget = max_image_bytes;
     for image in plan_images(model, messages) {
         // Decoding is the slow part, so a withheld image skips it, and a long
         // session pays nothing for the old screenshots past the cap.
         let edit = match image.withheld {
             Some(withheld) => note(withheld),
             None => match fix_for_wire(&image.source).await {
-                Fix::Keep => continue,
-                Fix::Replace(source) => ContentBlock::Image { source },
+                Fix::Keep if image.source.data.len() <= budget => {
+                    budget -= image.source.data.len();
+                    continue;
+                }
+                Fix::Replace(fixed) if fixed.data.len() <= budget => {
+                    budget -= fixed.data.len();
+                    ContentBlock::Image { source: fixed }
+                }
+                Fix::Keep | Fix::Replace(_) => note(IMAGE_BUDGET_NOTE),
                 Fix::Drop => note(IMAGE_UNUSABLE_NOTE),
             },
         };
@@ -2456,6 +2477,79 @@ mod tests {
             .count()
     }
 
+    async fn adapted_with_budget(
+        model: &Model,
+        content: Vec<ContentBlock>,
+        budget: usize,
+    ) -> Vec<ContentBlock> {
+        let messages = vec![Message {
+            role: Role::User,
+            content,
+            ..Default::default()
+        }];
+        adapt_images_within(model, &messages, budget).await[0]
+            .content
+            .clone()
+    }
+
+    #[tokio::test]
+    async fn image_bytes_evict_the_oldest_not_whole_the_request() {
+        let model = clamp_test_model(anthropic_spec());
+        let data = crate::image::png_base64(32, 32);
+        let block = || ContentBlock::Image {
+            source: ImageSource::new(ImageMediaType::Png, Arc::from(data.clone())),
+        };
+        let result =
+            adapted_with_budget(&model, vec![block(), block(), block()], data.len() * 2).await;
+        assert_eq!(image_count(&result), 2);
+        assert!(matches!(&result[0], ContentBlock::Text { text } if text == IMAGE_BUDGET_NOTE));
+    }
+
+    #[tokio::test]
+    async fn one_image_over_budget_does_not_stop_smaller_older_ones() {
+        let model = clamp_test_model(anthropic_spec());
+        let small = crate::image::png_base64(32, 32);
+        let big = crate::image::png_base64(256, 256);
+        assert!(big.len() > small.len(), "test premise: sizes differ");
+        let block = |data: &String| ContentBlock::Image {
+            source: ImageSource::new(ImageMediaType::Png, Arc::from(data.clone())),
+        };
+        let result = adapted_with_budget(
+            &model,
+            vec![block(&small), block(&big), block(&small)],
+            small.len() + big.len() - 1,
+        )
+        .await;
+        assert_eq!(image_count(&result), 2);
+        assert!(matches!(&result[1], ContentBlock::Text { text } if text == IMAGE_BUDGET_NOTE));
+    }
+
+    #[tokio::test]
+    async fn a_zero_image_budget_omits_all_images() {
+        let model = clamp_test_model(anthropic_spec());
+        let blocks = adapted_with_budget(&model, (1..=3).map(png_block).collect(), 0).await;
+        assert!(blocks.iter().all(
+            |block| matches!(block, ContentBlock::Text { text } if text == IMAGE_BUDGET_NOTE)
+        ));
+    }
+
+    #[tokio::test]
+    async fn adaptation_reads_the_models_image_budget() {
+        let mut model = clamp_test_model(anthropic_spec());
+        let data = crate::image::png_base64(32, 32);
+        model.max_image_bytes = data.len() * 2;
+        let block = || ContentBlock::Image {
+            source: ImageSource::new(ImageMediaType::Png, Arc::from(data.clone())),
+        };
+        let blocks = vec![Message {
+            role: Role::User,
+            content: vec![block(), block(), block()],
+            ..Default::default()
+        }];
+        let adapted = adapt_images_for_model(&model, &blocks).await;
+        assert_eq!(image_count(&adapted[0].content), 2);
+    }
+
     #[tokio::test]
     async fn adapt_images_borrows_when_nothing_has_to_change() {
         let model = clamp_test_model(anthropic_spec());
@@ -3309,6 +3403,7 @@ mod tests {
             turn_output_tokens: None,
             sources: FactSources::default(),
             context_window: 200_000,
+            max_image_bytes: maki_config::DEFAULT_MAX_REQUEST_IMAGE_BYTES,
             thinking_fields: None,
         }
     }

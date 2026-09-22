@@ -77,6 +77,10 @@ pub const DEFAULT_MAX_TIMEOUT_RETRIES: u32 = 10;
 /// period.
 pub const DEFAULT_MAX_RETRIES: u32 = 5;
 
+/// Anthropic refuses a request over 32MB. Image base64 accounts for most of
+/// the size of a heavy request; the transcript's share lives in the headroom.
+pub const DEFAULT_MAX_REQUEST_IMAGE_BYTES: usize = 24 * 1024 * 1024;
+
 pub const DEFAULT_MAX_LOG_BYTES_MB: u64 = 200;
 pub const DEFAULT_MAX_LOG_FILES: u32 = 10;
 pub const DEFAULT_INPUT_HISTORY_SIZE: usize = 100;
@@ -837,6 +841,7 @@ pub struct ProviderFileConfig {
     pub retry_max_ms: Option<u64>,
     pub max_retries: Option<u32>,
     pub max_timeout_retries: Option<u32>,
+    pub max_request_image_bytes: Option<usize>,
 }
 
 #[derive(Deserialize, Default, Debug, Merge)]
@@ -1585,6 +1590,10 @@ pub struct ProviderConfig {
     #[config(key = "max_timeout_retries", ty = "u32", default = DEFAULT_MAX_TIMEOUT_RETRIES,
              desc = "Max retries on stream timeouts")]
     pub max_timeout_retries: u32,
+
+    #[config(key = "max_request_image_bytes", ty = "usize", default = DEFAULT_MAX_REQUEST_IMAGE_BYTES,
+             desc = "Max total base64 image bytes per request; the oldest images are omitted past this, 0 omits all images")]
+    pub max_request_image_bytes: usize,
 }
 
 impl Default for ProviderConfig {
@@ -1601,6 +1610,7 @@ impl Default for ProviderConfig {
             retry_max_ms: DEFAULT_RETRY_MAX_MS,
             max_retries: DEFAULT_MAX_RETRIES,
             max_timeout_retries: DEFAULT_MAX_TIMEOUT_RETRIES,
+            max_request_image_bytes: DEFAULT_MAX_REQUEST_IMAGE_BYTES,
         }
     }
 }
@@ -1630,6 +1640,9 @@ impl ProviderConfig {
             retry_max_ms: f.retry_max_ms.unwrap_or(DEFAULT_RETRY_MAX_MS),
             max_retries: f.max_retries.unwrap_or(DEFAULT_MAX_RETRIES),
             max_timeout_retries: f.max_timeout_retries.unwrap_or(DEFAULT_MAX_TIMEOUT_RETRIES),
+            max_request_image_bytes: f
+                .max_request_image_bytes
+                .unwrap_or(DEFAULT_MAX_REQUEST_IMAGE_BYTES),
         })
     }
 }
@@ -3256,6 +3269,49 @@ mod tests {
         .unwrap();
         assert_eq!(config.provider.max_retries, 3);
         assert_eq!(config.provider.retry_base_ms, 50);
+    }
+
+    #[test]
+    fn provider_image_byte_budget_reads_defaults_and_zero() {
+        let config = RawConfig {
+            provider: ProviderFileConfig {
+                max_request_image_bytes: Some(4 * 1024 * 1024),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .into_config(&[])
+        .unwrap();
+        assert_eq!(config.provider.max_request_image_bytes, 4 * 1024 * 1024);
+        let defaults = RawConfig::default().into_config(&[]).unwrap().provider;
+        assert_eq!(
+            defaults.max_request_image_bytes,
+            DEFAULT_MAX_REQUEST_IMAGE_BYTES
+        );
+
+        let config = RawConfig {
+            provider: ProviderFileConfig {
+                max_request_image_bytes: None,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .into_config(&[])
+        .unwrap();
+        assert_eq!(
+            config.provider.max_request_image_bytes,
+            DEFAULT_MAX_REQUEST_IMAGE_BYTES
+        );
+        let config = RawConfig {
+            provider: ProviderFileConfig {
+                max_request_image_bytes: Some(0),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .into_config(&[])
+        .unwrap();
+        assert_eq!(config.provider.max_request_image_bytes, 0);
     }
 
     #[test]

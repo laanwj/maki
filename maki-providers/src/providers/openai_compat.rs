@@ -1613,6 +1613,7 @@ data: [DONE]\n\n";
             turn_output_tokens: None,
             sources: FactSources::default(),
             context_window: 131_072,
+            max_image_bytes: maki_config::DEFAULT_MAX_REQUEST_IMAGE_BYTES,
             thinking_fields: None,
         }
     }

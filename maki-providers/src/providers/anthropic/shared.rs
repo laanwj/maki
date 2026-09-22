@@ -685,6 +685,7 @@ mod tests {
             turn_output_tokens: None,
             sources: FactSources::default(),
             context_window: 200_000,
+            max_image_bytes: maki_config::DEFAULT_MAX_REQUEST_IMAGE_BYTES,
             thinking_fields: None,
         }
     }

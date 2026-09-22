@@ -8,7 +8,7 @@ use std::ops::AddAssign;
 use std::sync::Arc;
 
 use jiff::Timestamp;
-use maki_config::ModelPolicy;
+use maki_config::{DEFAULT_MAX_REQUEST_IMAGE_BYTES, ModelPolicy};
 use maki_storage::sessions::{
     Effort, MIN_THINKING_BUDGET, StoredTokenUsage, THINKING_ADAPTIVE, THINKING_OFF,
 };
@@ -372,6 +372,7 @@ impl ModelEntry {
             max_output_tokens: self.max_output_tokens.or(base.fallback_max_output),
             turn_output_tokens: None,
             context_window: self.context_window.unwrap_or(base.fallback_context_window),
+            max_image_bytes: DEFAULT_MAX_REQUEST_IMAGE_BYTES,
             thinking_fields: self.thinking_fields.clone().map(Box::new),
             sources: FactSources::default(),
         }
@@ -681,6 +682,8 @@ pub struct Model {
     /// turn budget. `None` leaves the declared cap standing.
     pub turn_output_tokens: Option<u32>,
     pub context_window: u32,
+    /// Total encoded image bytes a request to this model may carry.
+    pub max_image_bytes: usize,
     pub thinking_fields: Option<Box<ThinkingFields>>,
     pub sources: FactSources,
 }
@@ -768,6 +771,7 @@ impl Model {
             max_output_tokens,
             turn_output_tokens: None,
             context_window,
+            max_image_bytes: DEFAULT_MAX_REQUEST_IMAGE_BYTES,
             thinking_fields,
             sources: FactSources {
                 context_window: context_source,
@@ -806,6 +810,7 @@ impl Model {
             max_output_tokens: Some(max_output_tokens),
             turn_output_tokens: None,
             context_window,
+            max_image_bytes: DEFAULT_MAX_REQUEST_IMAGE_BYTES,
             thinking_fields: None,
             sources: FactSources {
                 context_window: FactSource::Catalog,
@@ -2235,6 +2240,7 @@ mod tests {
             turn_output_tokens: None,
             sources: FactSources::default(),
             context_window: 200_000,
+            max_image_bytes: DEFAULT_MAX_REQUEST_IMAGE_BYTES,
             thinking_fields: None,
         }
     }

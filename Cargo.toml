@@ -173,7 +173,7 @@ bitflags = "2"
 bytes = "1"
 futures = "0.3"
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
-rmcp = { version = "3", default-features = false, features = ["client", "auth", "reqwest", "transport-async-rw", "transport-streamable-http-client-reqwest"] }
+rmcp = { version = "3", default-features = false, features = ["client", "server", "auth", "reqwest", "transport-async-rw", "transport-streamable-http-client-reqwest"] }
 oauth2 = { version = "5", default-features = false }
 async-trait = "0.1"
 tokio-util = { version = "0.7", features = ["codec", "io", "rt"] }

@@ -130,6 +130,23 @@ pub async fn connect(
                 connect_http(name, url, headers, ca_file.as_deref(), storage).await?,
                 None,
             )),
+            Transport::Socket { path } => {
+                #[cfg(unix)]
+                {
+                    let stream = tokio::net::UnixStream::connect(path)
+                        .await
+                        .map_err(|e| start_failed(name, e))?;
+                    Ok((serve(name, stream).await?, None))
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = path;
+                    Err(start_failed(
+                        name,
+                        "unix sockets are unavailable on this platform",
+                    ))
+                }
+            }
         }
     })
     .await?;
@@ -1501,6 +1518,45 @@ mod tests {
         };
         assert_eq!(u128::from(timeout_ms), LISTING_TIMEOUT.as_millis());
         drop(release_tx);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_real_socket_server_completes_the_rmcp_handshake() {
+        #[derive(Clone, Default)]
+        struct TestServer;
+        impl rmcp::handler::server::ServerHandler for TestServer {
+            fn get_info(&self) -> rmcp::model::ServerConfig {
+                let mut info = rmcp::model::ServerConfig::default();
+                info.capabilities.tools = Some(Default::default());
+                info
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket_path = dir.path().join("maki-test.sock");
+        let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let service = rmcp::serve_server(TestServer, stream).await.unwrap();
+            let _ = service.waiting().await;
+        });
+
+        let connection = connect(
+            &ServerConfig {
+                name: "socket-test".into(),
+                timeout: Duration::from_secs(5),
+                startup_timeout: Duration::from_secs(5),
+                always_load: true,
+                transport: Transport::Socket { path: socket_path },
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(connection.list_tools().await.unwrap().is_empty());
+        drop(connection);
+        timeout(TIMEOUT, server).await.unwrap().unwrap();
     }
 
     #[tokio::test]

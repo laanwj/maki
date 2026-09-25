@@ -172,6 +172,7 @@ impl RawServerConfig {
 pub enum RawTransport {
     Stdio(RawStdioFields),
     Http(RawHttpFields),
+    Socket { path: PathBuf },
 }
 
 #[derive(Deserialize, Clone)]
@@ -249,6 +250,9 @@ pub enum Transport {
         headers: HashMap<String, String>,
         oauth: Option<OauthClientConfig>,
         ca_file: Option<PathBuf>,
+    },
+    Socket {
+        path: PathBuf,
     },
 }
 
@@ -397,6 +401,9 @@ pub fn parse_server(
                     .transpose()?,
             }
         }
+        RawTransport::Socket { path } => Transport::Socket {
+            path: expand_tilde(&path),
+        },
     };
     Ok(ServerConfig {
         name,
@@ -411,6 +418,7 @@ pub fn transport_kind(raw: &RawTransport) -> &'static str {
     match raw {
         RawTransport::Stdio(_) => "stdio",
         RawTransport::Http(_) => "http",
+        RawTransport::Socket { .. } => "socket",
     }
 }
 
@@ -941,6 +949,57 @@ enabled = true
         assert_eq!(infos[1].status, McpServerStatus::Disabled);
         assert_eq!(infos[2].status, McpServerStatus::Connecting);
         assert_eq!(infos[2].config_path, PathBuf::from("/test.toml"));
+    }
+
+    #[test]
+    fn socket_entries_parse_with_a_path_and_no_http_metadata() {
+        let config: McpConfig =
+            toml::from_str("[mcp.local]\npath = \"/tmp/maki-test.sock\"\n").unwrap();
+        assert_eq!(transport_kind(&config.mcp["local"].transport), "socket");
+        let infos = config.preliminary_infos(&[]);
+        assert!(infos[0].url.is_none());
+        assert!(infos[0].oauth.is_none());
+
+        let parsed = parse("local", config.mcp["local"].clone()).unwrap();
+        assert!(matches!(
+            parsed.transport,
+            Transport::Socket { ref path } if path.as_path() == Path::new("/tmp/maki-test.sock")
+        ));
+
+        let Some(home) = home() else { return };
+        let parsed = parse(
+            "local",
+            RawServerConfig::runtime(RawTransport::Socket {
+                path: "~/executor.sock".into(),
+            }),
+        )
+        .unwrap();
+        assert!(matches!(
+            parsed.transport,
+            Transport::Socket { ref path } if *path == home.join("executor.sock")
+        ));
+    }
+
+    #[test_case("[mcp.local]\npath = 7\n" ; "invalid_kind")]
+    #[test_case("[mcp.local]\ntimeout = 1000\n" ; "missing_path")]
+    fn malformed_socket_entries_are_rejected(source: &str) {
+        let Err(err) = toml::from_str::<McpConfig>(source) else {
+            panic!("malformed socket entry parsed");
+        };
+        assert!(err.to_string().contains("did not match any variant"));
+    }
+
+    #[test]
+    fn socket_enabled_and_disabled_statuses_follow_config() {
+        let config: McpConfig = toml::from_str(
+            "[mcp.on]\npath = \"/tmp/on.sock\"\n\
+             [mcp.off]\npath = \"/tmp/off.sock\"\nenabled = false\n",
+        )
+        .unwrap();
+        let infos = config.preliminary_infos(&[]);
+        let status = |name| &infos.iter().find(|info| info.name == name).unwrap().status;
+        assert!(matches!(status("on"), McpServerStatus::Connecting));
+        assert!(matches!(status("off"), McpServerStatus::Disabled));
     }
 
     #[test_case("defer_tools = 7\n", Some(7) ; "project_overrides_global")]

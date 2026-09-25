@@ -4853,6 +4853,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "pastey"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
+
+[[package]]
 name = "pem-rfc7468"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5974,9 +5980,11 @@ dependencies = [
  "jiff 1.1.0",
  "libc",
  "oauth2",
+ "pastey",
  "percent-encoding",
  "pin-project-lite",
  "reqwest",
+ "schemars 1.2.3",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -5989,6 +5997,7 @@ dependencies = [
  "unicode-general-category",
  "unicode-normalization",
  "url",
+ "uuid",
 ]
 
 [[package]]

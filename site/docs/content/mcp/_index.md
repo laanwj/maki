@@ -7,7 +7,7 @@ group = "Reference"
 
 # MCP (Model Context Protocol)
 
-Maki connects to external tool servers over MCP. Both **stdio** and **HTTP** transports are supported.
+Maki connects to external tool servers over MCP. Stdio, HTTP, and Unix socket transports are supported.
 
 ## Configuration
 
@@ -67,12 +67,22 @@ ca_file = "~/certs/corp-ca.pem"
 
 Maki checks certificates against the operating system's trust store, so a CA that is already trusted in the macOS keychain or the Windows certificate store works without `ca_file`. Set `ca_file` for a CA that is not in that store. The bundle replaces the default CAs for this server and its OAuth endpoints. If OAuth goes through a public provider, add the public CAs to the bundle too, for example `cat /etc/ssl/cert.pem corp-ca.pem > bundle.pem`. The path expands `${VAR}` and `~`, and a relative path starts from the folder of the `mcp.toml` that sets it. On Linux, you can instead trust a CA for every HTTPS request Maki makes by pointing `SSL_CERT_FILE` at a bundle that holds the public CAs as well. On macOS and Windows, MCP servers ignore `SSL_CERT_FILE`, so use `ca_file` there.
 
+### Unix sockets
+
+Use `path` to connect to a server listening on a Unix socket. The server exchanges newline-delimited JSON-RPC MCP messages on that socket.
+
+```toml
+[mcp.local-tools]
+path = "/run/user/1000/tools.sock"
+```
+
 ### All options
 
 | Field | Type | Default | Notes |
 |-------|------|---------|-------|
 | `command` | array | | Stdio: program + args |
 | `url` | string | | HTTP: server URL |
+| `path` | path | | Unix socket: socket file path |
 | `environment` | map | | Stdio only. Values expand `${VAR}` from the environment |
 | `headers` | map | | HTTP only. Values expand `${VAR}` from the environment |
 | `oauth` | table | | HTTP only: OAuth client (optional `client_id`, optional `client_secret`, optional `callback_port`, optional `callback_path`, optional `callback_hostname`, optional `callback_scheme`) |
@@ -82,7 +92,7 @@ Maki checks certificates against the operating system's trust store, so a CA tha
 | `enabled` | bool | true | |
 | `always_load` | bool | false | Skip tool search, load all tools upfront |
 
-Set `command` for stdio, `url` for HTTP. Pick one.
+Set `command` for stdio, `url` for HTTP, and `path` for a Unix socket. Pick one.
 
 One option lives at the top level of `mcp.toml`, outside any server:
 

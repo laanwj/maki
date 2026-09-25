@@ -31,7 +31,7 @@ use arc_swap::{ArcSwap, Guard};
 use maki_config::ProjectConfig;
 use maki_providers::{AgentError, ContentBlock, DEFER_LOADING_KEY, Message, Model, Role};
 use maki_storage::blocking;
-use rmcp::model::{Prompt, PromptArgument, Tool};
+use rmcp::model::{ErrorCode, Prompt, PromptArgument, Resource, ResourceContents, Tool};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{oneshot, watch};
@@ -215,6 +215,7 @@ struct ToolIndex {
     tools: HashMap<Arc<str>, ToolRef>,
     prompts: HashMap<String, PromptRef>,
     descriptors: Arc<[ToolDescriptor]>,
+    transports: HashMap<Arc<str>, Arc<dyn McpTransport>>,
 }
 
 /// One published MCP tool. Wire name and search text are derived from
@@ -796,6 +797,37 @@ impl McpHandle {
             .collect())
     }
 
+    fn server_transport(&self, server: &str) -> Result<Arc<dyn McpTransport>, McpError> {
+        self.index
+            .load()
+            .transports
+            .get(server)
+            .cloned()
+            .ok_or_else(|| McpError::UnknownServer {
+                name: server.into(),
+            })
+    }
+
+    pub async fn list_resources(&self, server: &str) -> Result<Vec<Resource>, McpError> {
+        let listed = self.server_transport(server)?.list_resources().await;
+        match listed {
+            Err(McpError::RpcError { code, .. })
+                if code == i64::from(ErrorCode::METHOD_NOT_FOUND.0) =>
+            {
+                Ok(Vec::new())
+            }
+            listed => listed,
+        }
+    }
+
+    pub async fn read_resource(
+        &self,
+        server: &str,
+        uri: &str,
+    ) -> Result<Vec<ResourceContents>, McpError> {
+        self.server_transport(server)?.read_resource(uri).await
+    }
+
     pub async fn shutdown(&self) {
         let (ack_tx, ack_rx) = oneshot::channel();
         self.send(McpCommand::Shutdown { ack: ack_tx });
@@ -1214,6 +1246,7 @@ fn apply_start_result(
 fn publish(inner: &McpManagerInner, index: &ArcSwap<ToolIndex>, snapshot: &ArcSwap<McpSnapshot>) {
     let mut tools = HashMap::new();
     let mut prompts = HashMap::new();
+    let mut transports = HashMap::new();
     let mut descriptors: Vec<ToolDescriptor> = Vec::new();
     let mut server_infos = Vec::with_capacity(inner.entries.len());
     let mut prompt_infos = Vec::new();
@@ -1233,6 +1266,7 @@ fn publish(inner: &McpManagerInner, index: &ArcSwap<ToolIndex>, snapshot: &ArcSw
         if let Some(ref transport) = entry.transport
             && entry.status != McpServerStatus::Disabled
         {
+            transports.insert(Arc::from(entry.name.as_str()), Arc::clone(transport));
             let always_load = entry.config.as_ref().is_some_and(|c| c.always_load);
             for t in &entry.tools {
                 tools.insert(
@@ -1283,6 +1317,7 @@ fn publish(inner: &McpManagerInner, index: &ArcSwap<ToolIndex>, snapshot: &ArcSw
         tools,
         prompts,
         descriptors: descriptors.into(),
+        transports,
     }));
     snapshot.store(Arc::new(McpSnapshot {
         infos: server_infos,
@@ -1312,6 +1347,7 @@ pub mod test_support {
         McpHandle, McpManagerInner, McpSession, McpSnapshot, McpToolDef, SEPARATOR, ServerEntry,
         ToolIndex, publish,
     };
+    use rmcp::model::{Resource, ResourceContents};
 
     /// Goes through the real `publish` path, so it cannot drift from how the
     /// index is built in production. Tools are named `server.tool`.
@@ -1374,6 +1410,15 @@ pub mod test_support {
             _arguments: &'a HashMap<String, String>,
         ) -> BoxFuture<'a, Result<Vec<PromptMessage>, McpError>> {
             Box::pin(async move { Err(McpError::UnknownPrompt { name: name.into() }) })
+        }
+        fn list_resources(&self) -> BoxFuture<'_, Result<Vec<Resource>, McpError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn read_resource<'a>(
+            &'a self,
+            _uri: &'a str,
+        ) -> BoxFuture<'a, Result<Vec<ResourceContents>, McpError>> {
+            Box::pin(async { Ok(Vec::new()) })
         }
         fn shutdown<'a>(&'a self) -> BoxFuture<'a, ()> {
             Box::pin(async {})
@@ -1497,6 +1542,99 @@ mod tests {
     const MCP_TOML: &str = "mcp.toml";
     const SERVER: &str = "srv";
     const CHALLENGE: &str = r#"Bearer resource_metadata="https://srv.example/.well-known""#;
+    const RESOURCE_URI: &str = "file:///ws/main.rs";
+
+    struct ResourceStub {
+        resources: Option<Vec<Resource>>,
+    }
+
+    impl McpTransport for ResourceStub {
+        fn call_tool<'a>(
+            &'a self,
+            name: &'a str,
+            _args: &'a Value,
+        ) -> transport::BoxFuture<'a, Result<transport::ToolReply, McpError>> {
+            Box::pin(async move { Err(McpError::UnknownTool { name: name.into() }) })
+        }
+
+        fn get_prompt<'a>(
+            &'a self,
+            name: &'a str,
+            _arguments: &'a HashMap<String, String>,
+        ) -> transport::BoxFuture<'a, Result<Vec<PromptMessage>, McpError>> {
+            Box::pin(async move { Err(McpError::UnknownPrompt { name: name.into() }) })
+        }
+
+        fn list_resources(&self) -> transport::BoxFuture<'_, Result<Vec<Resource>, McpError>> {
+            let resources = self.resources.clone();
+            Box::pin(async move {
+                resources.ok_or_else(|| McpError::RpcError {
+                    server: "resource".into(),
+                    code: i64::from(ErrorCode::METHOD_NOT_FOUND.0),
+                    message: "no such method: resources/list".into(),
+                })
+            })
+        }
+
+        fn read_resource<'a>(
+            &'a self,
+            uri: &'a str,
+        ) -> transport::BoxFuture<'a, Result<Vec<ResourceContents>, McpError>> {
+            Box::pin(async move { Ok(vec![ResourceContents::text("fn main() {}\n", uri)]) })
+        }
+
+        fn shutdown<'a>(&'a self) -> transport::BoxFuture<'a, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    fn resource_handle(resources: Option<Vec<Resource>>) -> McpHandle {
+        let mut entry = fake_entry("resource", Arc::new(ResourceStub { resources }));
+        entry.tools.clear();
+        let inner = McpManagerInner {
+            entries: vec![entry],
+            generation: 0,
+        };
+        let handle = McpHandle::for_test(unbounded_channel().0);
+        publish(&inner, &handle.index, &handle.snapshot);
+        handle
+    }
+
+    #[tokio::test]
+    async fn list_resources_returns_entries() {
+        let handle = resource_handle(Some(vec![Resource::new(RESOURCE_URI, "main.rs")]));
+        let resources = handle.list_resources("resource").await.unwrap();
+        assert_eq!(resources.len(), 1);
+        assert_eq!(resources[0].uri, RESOURCE_URI);
+    }
+
+    #[tokio::test]
+    async fn read_resource_returns_contents() {
+        let handle = resource_handle(Some(Vec::new()));
+        let contents = handle
+            .read_resource("resource", RESOURCE_URI)
+            .await
+            .unwrap();
+        assert_eq!(
+            contents,
+            vec![ResourceContents::text("fn main() {}\n", RESOURCE_URI)]
+        );
+    }
+
+    #[tokio::test]
+    async fn resources_unknown_server_errors() {
+        let handle = resource_handle(Some(Vec::new()));
+        assert!(matches!(
+            handle.list_resources("nope").await,
+            Err(McpError::UnknownServer { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn list_resources_method_not_found_yields_empty() {
+        let handle = resource_handle(None);
+        assert!(handle.list_resources("resource").await.unwrap().is_empty());
+    }
 
     fn stdio_raw(cmd: &[&str]) -> RawServerConfig {
         RawServerConfig {
@@ -1570,6 +1708,15 @@ mod tests {
             _name: &'a str,
             _arguments: &'a HashMap<String, String>,
         ) -> transport::BoxFuture<'a, Result<Vec<PromptMessage>, McpError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn list_resources(&self) -> transport::BoxFuture<'_, Result<Vec<Resource>, McpError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn read_resource<'a>(
+            &'a self,
+            _uri: &'a str,
+        ) -> transport::BoxFuture<'a, Result<Vec<ResourceContents>, McpError>> {
             Box::pin(async { Ok(Vec::new()) })
         }
         fn shutdown<'a>(&'a self) -> transport::BoxFuture<'a, ()> {
@@ -2316,6 +2463,10 @@ mod tests {
         assert!(entry.transport.is_none());
         assert_eq!(entry.status, McpServerStatus::Disabled);
         assert!(handle.resolve(TOOL_NAME).is_none());
+        assert!(matches!(
+            handle.handle.list_resources("srv").await,
+            Err(McpError::UnknownServer { .. })
+        ));
         let mut tools = json!([]);
         handle.extend_tools(&mut tools, ToolDeferral::Client);
         assert!(tools.as_array().unwrap().is_empty());

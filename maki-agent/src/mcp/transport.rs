@@ -22,9 +22,10 @@ use reqwest::{Certificate, Client, ClientBuilder, Error as ReqwestError, StatusC
 use rmcp::model::{
     CallToolRequestParams, ClientCapabilities, ClientConfig, ClientRequest, ConstString,
     ContentBlock, ErrorCode, ErrorData, GetPromptRequestParams, Implementation, InitializeResult,
-    InitializeResultMethod, ListPromptsRequest, ListPromptsRequestMethod, ListToolsRequest,
-    ListToolsRequestMethod, PaginatedRequestParams, Prompt, ProtocolVersion, ResourceContents,
-    Role, ServerResult, Tool,
+    InitializeResultMethod, ListPromptsRequest, ListPromptsRequestMethod, ListResourcesRequest,
+    ListResourcesRequestMethod, ListToolsRequest, ListToolsRequestMethod, PaginatedRequestParams,
+    Prompt, ProtocolVersion, ReadResourceRequest, ReadResourceRequestMethod,
+    ReadResourceRequestParams, Resource, ResourceContents, Role, ServerResult, Tool,
 };
 use rmcp::service::{ClientInitializeError, Peer, RunningService};
 use rmcp::transport::common::http_header::{HEADER_LAST_EVENT_ID, HEADER_SESSION_ID};
@@ -67,6 +68,11 @@ pub trait McpTransport: Send + Sync {
         name: &'a str,
         arguments: &'a HashMap<String, String>,
     ) -> BoxFuture<'a, Result<Vec<PromptMessage>, McpError>>;
+    fn list_resources(&self) -> BoxFuture<'_, Result<Vec<Resource>, McpError>>;
+    fn read_resource<'a>(
+        &'a self,
+        uri: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<ResourceContents>, McpError>>;
     fn shutdown<'a>(&'a self) -> BoxFuture<'a, ()>;
     fn child_pids(&self) -> Vec<u32> {
         Vec::new()
@@ -173,6 +179,12 @@ impl Connection {
             .is_some_and(|info| info.capabilities.prompts.is_some())
     }
 
+    pub fn declares_resources(&self) -> bool {
+        self.peer
+            .peer_info()
+            .is_some_and(|info| info.capabilities.resources.is_some())
+    }
+
     pub async fn list_tools(&self) -> Result<Vec<Tool>, McpError> {
         self.listing(paginate(|params| async move {
             let page = match self.send(ListToolsRequest::with_param(params)).await? {
@@ -202,6 +214,35 @@ impl Connection {
             }
             listed => listed,
         }
+    }
+
+    pub async fn list_resources(&self) -> Result<Vec<Resource>, McpError> {
+        if !self.declares_resources() {
+            return Ok(Vec::new());
+        }
+        self.listing(paginate(|params| async move {
+            let page = match self.send(ListResourcesRequest::with_param(params)).await? {
+                ServerResult::ListResourcesResult(page) => page,
+                other => reparse(&self.name, ListResourcesRequestMethod::VALUE, &other)?,
+            };
+            Ok((page.resources, page.next_cursor))
+        }))
+        .await
+    }
+
+    pub async fn read_resource(&self, uri: &str) -> Result<Vec<ResourceContents>, McpError> {
+        let params = ReadResourceRequestParams::new(uri);
+        let result = match within(
+            self.timeout,
+            &self.name,
+            self.send(ReadResourceRequest::new(params)),
+        )
+        .await?
+        {
+            ServerResult::ReadResourceResult(result) => result,
+            other => reparse(&self.name, ReadResourceRequestMethod::VALUE, &other)?,
+        };
+        Ok(result.contents)
     }
 
     // TODO: back to `list_all_tools`/`list_all_prompts` when rmcp keeps the parse error:
@@ -268,6 +309,17 @@ impl McpTransport for Connection {
             );
             Ok(reply)
         })
+    }
+
+    fn list_resources(&self) -> BoxFuture<'_, Result<Vec<Resource>, McpError>> {
+        Box::pin(Connection::list_resources(self))
+    }
+
+    fn read_resource<'a>(
+        &'a self,
+        uri: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<ResourceContents>, McpError>> {
+        Box::pin(Connection::read_resource(self, uri))
     }
 
     fn get_prompt<'a>(
@@ -851,7 +903,7 @@ mod tests {
         let result = match req.body["method"].as_str() {
             Some("initialize") => json!({
                 "protocolVersion": "2025-11-25",
-                "capabilities": {"tools": {}},
+                "capabilities": {"tools": {}, "resources": {}},
                 "serverInfo": {"name": "mock", "version": "1"},
             }),
             Some("tools/list") => {
@@ -859,6 +911,8 @@ mod tests {
             }
             Some("tools/call") => json!({"content": [{"type": "text", "text": TOOL_TEXT}]}),
             Some("prompts/list") => json!({"prompts": []}),
+            Some("resources/list") => json!({"resources": []}),
+            Some("resources/read") => json!({"contents": []}),
             _ => json!({}),
         };
         rpc_result(&id, result)
@@ -1492,6 +1546,7 @@ mod tests {
 
     #[test_case("tools/list" ; "tools")]
     #[test_case("prompts/list" ; "prompts")]
+    #[test_case("resources/list" ; "resources")]
     #[tokio::test]
     async fn hung_listing_ends_on_the_startup_timeout(method: &'static str) {
         let (release_tx, release_rx) = channel::<()>();
@@ -1509,7 +1564,10 @@ mod tests {
 
         let listed = async {
             connection.list_tools().await?;
-            connection.list_prompts().await
+            match method {
+                "resources/list" => connection.list_resources().await.map(|_| ()),
+                _ => connection.list_prompts().await.map(|_| ()),
+            }
         }
         .await;
 
@@ -1520,16 +1578,82 @@ mod tests {
         drop(release_tx);
     }
 
+    #[tokio::test]
+    async fn hung_resource_read_ends_on_the_request_timeout() {
+        let (release_tx, release_rx) = channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+        let base = spawn_server(move |req| {
+            if req.body["method"] == "resources/read" {
+                let _ = release_rx.lock().unwrap().recv_timeout(TIMEOUT);
+            }
+            mcp_reply(req)
+        });
+        let mut config = http_config(&base, &[]);
+        config.timeout = LISTING_TIMEOUT;
+        let connection = connect(&config, None).await.unwrap();
+
+        let read = connection.read_resource("file:///ws/main.rs").await;
+
+        let Err(McpError::Timeout { timeout_ms, .. }) = read else {
+            panic!("expected Timeout, got {read:?}");
+        };
+        assert_eq!(u128::from(timeout_ms), LISTING_TIMEOUT.as_millis());
+        drop(release_tx);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_real_socket_server_completes_the_rmcp_handshake() {
+    async fn a_real_socket_server_completes_rmcp_tool_and_resource_requests() {
+        use rmcp::model::{
+            ListResourcesResult, ReadResourceResponse, ReadResourceResult,
+            ServerConfig as RmcpServerConfig,
+        };
+        use rmcp::service::RequestContext;
+        use rmcp::{RoleServer, ServerHandler};
+
         #[derive(Clone, Default)]
         struct TestServer;
-        impl rmcp::handler::server::ServerHandler for TestServer {
-            fn get_info(&self) -> rmcp::model::ServerConfig {
-                let mut info = rmcp::model::ServerConfig::default();
+        impl ServerHandler for TestServer {
+            fn get_info(&self) -> RmcpServerConfig {
+                let mut info = RmcpServerConfig::default();
                 info.capabilities.tools = Some(Default::default());
+                info.capabilities.resources = Some(Default::default());
                 info
+            }
+
+            async fn list_resources(
+                &self,
+                request: Option<PaginatedRequestParams>,
+                _context: RequestContext<RoleServer>,
+            ) -> Result<ListResourcesResult, ErrorData> {
+                let second = request.and_then(|params| params.cursor).is_some();
+                Ok(ListResourcesResult {
+                    resources: if second {
+                        vec![Resource::new("file:///ws/pixel.bin", "pixel.bin")]
+                    } else {
+                        vec![Resource::new("file:///ws/main.rs", "main.rs")]
+                    },
+                    next_cursor: Some("last".into()),
+                    ..Default::default()
+                })
+            }
+
+            async fn read_resource(
+                &self,
+                request: ReadResourceRequestParams,
+                _context: RequestContext<RoleServer>,
+            ) -> Result<ReadResourceResponse, ErrorData> {
+                let content = if Path::new(&request.uri)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("bin"))
+                {
+                    ResourceContents::blob("AP8=", request.uri)
+                } else {
+                    ResourceContents::text("fn main() {}\n", request.uri)
+                };
+                Ok(ReadResourceResponse::Complete(ReadResourceResult::new(
+                    vec![content],
+                )))
             }
         }
 
@@ -1554,7 +1678,22 @@ mod tests {
         )
         .await
         .unwrap();
+        assert!(connection.declares_tools());
+        assert!(connection.declares_resources());
         assert!(connection.list_tools().await.unwrap().is_empty());
+        let resources = connection.list_resources().await.unwrap();
+        assert_eq!(resources.len(), 2);
+        assert_eq!(resources[0].uri, "file:///ws/main.rs");
+        assert_eq!(resources[1].uri, "file:///ws/pixel.bin");
+        let contents = connection.read_resource(&resources[0].uri).await.unwrap();
+        assert_eq!(
+            contents,
+            vec![ResourceContents::text("fn main() {}\n", &resources[0].uri)]
+        );
+        assert_eq!(
+            connection.read_resource(&resources[1].uri).await.unwrap(),
+            vec![ResourceContents::blob("AP8=", &resources[1].uri)]
+        );
         drop(connection);
         timeout(TIMEOUT, server).await.unwrap().unwrap();
     }

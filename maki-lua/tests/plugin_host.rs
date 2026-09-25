@@ -7104,21 +7104,71 @@ fn session_opts_validation_rejects(opts: &str, expected: &str) {
 }
 
 fn load_img_tool(host: &PluginHost) {
+    load_img_tool_as(host, "img_probe", "aGVsbG8=");
+}
+
+fn load_img_tool_as(host: &PluginHost, name: &str, data: &str) {
+    load_img_tool_with_audience(host, name, data, false);
+}
+
+fn load_img_tool_with_audience(host: &PluginHost, name: &str, data: &str, interpreter: bool) {
     let src = format!(
         r#"maki.api.register_tool({{
-            name = "img_probe",
+            name = "{name}",
             description = "test",
             schema = {MINIMAL_SCHEMA},
-            audiences = {{ "main" }},
+            audiences = {{ "main", ({interpreter}) and "interpreter" or nil }},
             handler = function(input, ctx)
                 return {{
                     llm_output = "[image: test 1x1]",
-                    image = {{ media_type = "image/png", data = "aGVsbG8=" }},
+                    image = {{ media_type = "image/png", data = "{data}" }},
                 }}
             end
         }})"#
     );
-    host.load_source("img_plugin", &src).unwrap();
+    host.load_source(name, &src).unwrap();
+}
+
+#[test]
+fn code_execution_images_reach_model_history() {
+    use maki_agent::agent::tool_dispatch;
+    use maki_agent::tools::CallOrigin;
+
+    const IMAGE: &str = "Y29kZSBleGVjdXRpb24=";
+    let (reg, host) = builtins_host();
+    load_img_tool_with_audience(&host, "img_interpreter", IMAGE, true);
+    assert!(
+        reg.get("img_interpreter")
+            .unwrap()
+            .tool
+            .audience()
+            .contains(maki_agent::tools::ToolAudience::INTERPRETER)
+    );
+    let mut ctx = maki_agent::tools::test_support::stub_ctx(&AgentMode::Build);
+    ctx.registry = Arc::clone(&reg);
+    let done = runtime().block_on(tool_dispatch::run(
+        "code-images".into(),
+        "code_execution",
+        &json!({
+            "code": "result = await img_interpreter()\nprint(result)",
+            "timeout": 10,
+        }),
+        &ctx,
+        CallOrigin::Model,
+    ));
+    assert!(!done.is_error, "got: {}", done.output.as_text());
+    assert!(done.output.as_text().contains("[image: test 1x1]"));
+
+    let message = maki_agent::types::tool_results(vec![done]);
+    let images: Vec<_> = message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Image { source } => Some(source.data.as_ref()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(images, [IMAGE]);
 }
 
 #[test]
@@ -7136,9 +7186,7 @@ fn lua_tool_image_reply_maps_to_image_output() {
 }
 
 #[test]
-fn call_tool_flattens_image_output_with_not_visible_note() {
-    use maki_agent::tools::interpreter_bridge::IMAGE_NOT_VISIBLE_NOTE;
-
+fn call_tool_flattens_image_output_to_its_caption() {
     let reg = fresh_registry();
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
     load_img_tool(&host);
@@ -7162,7 +7210,50 @@ fn call_tool_flattens_image_output_with_not_visible_note() {
         Some(Arc::clone(&reg)),
     )
     .unwrap();
-    assert_eq!(out, format!("[image: test 1x1] ({IMAGE_NOT_VISIBLE_NOTE})"));
+    assert_eq!(out, "[image: test 1x1]");
+}
+
+#[test]
+fn batch_children_images_reach_model_history_once_per_unique_source() {
+    use maki_agent::agent::tool_dispatch;
+    use maki_agent::tools::CallOrigin;
+
+    const FIRST_IMAGE: &str = "aGVsbG8=";
+    const SECOND_IMAGE: &str = "aDI=";
+    let (reg, host) = builtins_host();
+    load_img_tool(&host);
+    load_img_tool_as(&host, "img_probe_other", SECOND_IMAGE);
+    let mut ctx = maki_agent::tools::test_support::stub_ctx(&AgentMode::Build);
+    ctx.registry = Arc::clone(&reg);
+    let done = runtime().block_on(tool_dispatch::run(
+        "batch-images".into(),
+        "batch",
+        &json!({
+            "tool_calls": [
+                { "tool": "img_probe", "parameters": {} },
+                { "tool": "img_probe_other", "parameters": {} },
+                { "tool": "img_probe", "parameters": {} },
+            ]
+        }),
+        &ctx,
+        CallOrigin::Model,
+    ));
+    assert!(!done.is_error, "got: {}", done.output.as_text());
+    assert_eq!(
+        done.output.as_text().matches("[image: test 1x1]").count(),
+        3
+    );
+
+    let message = maki_agent::types::tool_results(vec![done]);
+    let images: Vec<_> = message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Image { source } => Some(source.data.as_ref()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(images, [FIRST_IMAGE, SECOND_IMAGE]);
 }
 
 #[test]
@@ -7171,8 +7262,6 @@ fn view_image_tool_returns_image_output() {
 
     let (reg, _host) = builtins_host();
 
-    // The code_execution bridge flattens output to text, so view_image is
-    // pointless from the interpreter.
     let audience = reg.get("view_image").unwrap().tool.audience();
     assert!(audience.contains(maki_agent::tools::ToolAudience::MAIN));
     assert!(!audience.contains(maki_agent::tools::ToolAudience::INTERPRETER));
@@ -7320,7 +7409,7 @@ fn view_image_small_gif_passes_through_unchanged() {
 }
 
 #[test]
-fn interpreter_bridge_flattens_image_with_visibility_note() {
+fn interpreter_bridge_returns_caption_and_retains_pixels_for_the_model() {
     let reg = fresh_registry();
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
     load_img_tool(&host);
@@ -7334,11 +7423,11 @@ fn interpreter_bridge_flattens_image_with_visibility_note() {
             &serde_json::json!({}),
         ))
         .unwrap();
-    assert!(out.starts_with("[image: test 1x1]"), "got: {out}");
-    assert!(
-        out.contains(maki_agent::tools::interpreter_bridge::IMAGE_NOT_VISIBLE_NOTE),
-        "got: {out}"
-    );
+    assert_eq!(out, "[image: test 1x1]");
+    let images = ctx.nested_images.take();
+    assert_eq!(images.len(), 1);
+    assert_eq!(&*images[0].data, "aGVsbG8=");
+    assert!(ctx.nested_images.take().is_empty());
 }
 
 /// The sessions picker parks its command handler in a `win:recv` loop while a

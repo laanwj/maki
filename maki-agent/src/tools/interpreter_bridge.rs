@@ -4,9 +4,6 @@ use crate::agent::tool_dispatch;
 
 use super::{CallOrigin, ToolContext};
 
-pub const IMAGE_NOT_VISIBLE_NOTE: &str =
-    "image pixels are not visible from here; call the tool directly to see them";
-
 pub async fn dispatch(ctx: &ToolContext, name: &str, input: &Value) -> Result<String, String> {
     ctx.deadline.check()?;
     let done = tool_dispatch::run(String::new(), name, input, ctx, CallOrigin::Nested).await;
@@ -17,11 +14,7 @@ pub async fn dispatch(ctx: &ToolContext, name: &str, input: &Value) -> Result<St
 /// Both the interpreter and `maki.agent.call_tool` come through here,
 /// so the two can never drift apart.
 pub fn flatten(done: &crate::ToolDoneEvent) -> Result<String, String> {
-    let mut text = done.output.as_text();
-    // The pixels are dropped here; say so instead of implying they were seen.
-    if !done.is_error && !done.output.images().is_empty() {
-        text = format!("{text} ({IMAGE_NOT_VISIBLE_NOTE})");
-    }
+    let text = done.output.as_text();
     if done.is_error { Err(text) } else { Ok(text) }
 }
 
@@ -61,7 +54,7 @@ mod tests {
     const SHOT_TOOL: &str = "srv__shot";
     const PIXELS: &str = "aGVsbG8=";
 
-    #[test_case(false, Ok(format!("{SHOT_TEXT} ({IMAGE_NOT_VISIBLE_NOTE})")) ; "success_says_the_pixels_were_dropped")]
+    #[test_case(false, Ok(SHOT_TEXT.into()) ; "success_returns_the_caption")]
     #[test_case(true, Err(SHOT_TEXT.into()) ; "error_stays_as_it_is")]
     fn flatten_output_with_images(is_error: bool, expected: Result<String, String>) {
         let output = TextOutput {

@@ -34,8 +34,8 @@ use crate::permissions::PermissionManager;
 use crate::prompt::ResolvedPrompts;
 use crate::tools::hook::Verdict;
 use crate::tools::{
-    BackgroundFor, Deadline, FileAccess, LocalTools, ToolAudience, ToolContext, ToolFilter,
-    ToolOutputMode, ToolRegistry,
+    BackgroundFor, Deadline, FileAccess, LocalTools, NestedImages, ToolAudience, ToolContext,
+    ToolFilter, ToolOutputMode, ToolRegistry,
 };
 use crate::{
     AgentConfig, AgentError, AgentEvent, AgentInput, AgentMode, DoneReason, EventSender,
@@ -1176,6 +1176,8 @@ impl<'h> Agent<'h> {
             loaded_instructions: self.loaded_instructions.clone(),
             instruction_files: self.instruction_files.clone(),
             call_instructions: CallInstructions::default(),
+            nested_images: NestedImages::default(),
+            attach_instructions: true,
             call: None,
             mailbox: self.mailbox.clone(),
             cancel: self.cancel.clone(),

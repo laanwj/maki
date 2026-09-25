@@ -1,4 +1,5 @@
 use std::any::Any;
+use std::collections::HashSet;
 use std::fmt::Write;
 use std::ops::AddAssign;
 use std::slice;
@@ -265,7 +266,7 @@ pub enum ToolOutput {
         blocks: Vec<InstructionBlock>,
     },
     Image {
-        source: maki_providers::ImageSource,
+        source: ImageSource,
         /// Caption for the tool_result block, e.g. "[image: slack.jpeg 222KB]";
         /// the pixels ride separately as a `ContentBlock::Image`.
         text: String,
@@ -557,11 +558,22 @@ pub struct CallRecord {
     /// After every input hook had its say.
     pub input: serde_json::Value,
     pub duration: Duration,
+    /// Images from nested tools, kept out of the text returned to their caller.
+    pub nested_images: Vec<ImageSource>,
 }
 
 const UNKNOWN_TOOL: &str = "unknown";
 
 impl ToolDoneEvent {
+    pub fn image_sources(&self) -> impl Iterator<Item = &ImageSource> {
+        let nested = self
+            .call
+            .as_deref()
+            .map(|call| call.nested_images.as_slice())
+            .unwrap_or_default();
+        self.output.images().iter().chain(nested)
+    }
+
     pub fn new(id: String, tool: Arc<str>, output: ToolOutput, is_error: bool) -> Self {
         Self {
             id,
@@ -606,10 +618,19 @@ impl ToolDoneEvent {
 pub fn tool_results(results: Vec<ToolDoneEvent>) -> Message {
     let mut content = Vec::with_capacity(results.len());
     let mut images = Vec::new();
+    let mut seen_images = HashSet::new();
     let mut receipts = Vec::new();
     for r in results {
         if r.backgrounded {
             receipts.push(r.id.clone());
+        }
+        for source in r.image_sources() {
+            let key = (source.media_type.mime(), Arc::clone(&source.data));
+            if seen_images.insert(key) {
+                images.push(ContentBlock::Image {
+                    source: source.clone(),
+                });
+            }
         }
         content.push(ContentBlock::ToolResult {
             tool_use_id: r.id,
@@ -617,9 +638,6 @@ pub fn tool_results(results: Vec<ToolDoneEvent>) -> Message {
             is_error: r.is_error,
             loaded_tools: r.output.loaded_tools().to_vec(),
         });
-        images.extend(r.output.images().iter().map(|source| ContentBlock::Image {
-            source: source.clone(),
-        }));
     }
     // Anthropic wants every tool_result before other content in the user
     // message, so images go after all results.
@@ -1843,6 +1861,57 @@ mod tests {
         let loaded: ToolOutput = serde_json::from_str(&saved).unwrap();
         assert_eq!(loaded.as_text(), FILTERABLE_TEXT);
         assert_eq!(&*loaded.images()[0].data, PIXELS);
+    }
+
+    #[test]
+    fn tool_results_append_direct_and_nested_images_once() {
+        const DIRECT: &str = "ZGlyZWN0";
+        const ADDITIONAL: &str = "YWRkaXRpb25hbA==";
+        const NESTED: &str = "bmVzdGVk";
+        let source = |data| ImageSource::new(maki_providers::ImageMediaType::Png, Arc::from(data));
+        let done = |id: &str, output: ToolOutput| ToolDoneEvent {
+            call: None,
+            id: id.into(),
+            tool: Arc::from("t"),
+            output: Arc::new(output),
+            is_error: false,
+            annotation: None,
+            written_path: None,
+            backgrounded: false,
+        };
+        let mut output = TextOutput {
+            images: vec![source(DIRECT), source(ADDITIONAL), source(DIRECT)],
+            .."direct".into()
+        };
+        output.loaded_tools = vec!["srv__loaded".into()];
+        let mut direct = done("direct", ToolOutput::Plain(output));
+        let mut nested = done("nested", ToolOutput::Plain("nested".into()));
+        nested.call = Some(Box::new(CallRecord {
+            input: serde_json::json!({}),
+            duration: Duration::ZERO,
+            nested_images: vec![source(NESTED), source(ADDITIONAL)],
+        }));
+
+        let message = tool_results(vec![direct.clone(), nested]);
+        let images: Vec<_> = message.content[2..]
+            .iter()
+            .map(|block| match block {
+                ContentBlock::Image { source } => source.data.as_ref(),
+                other => panic!("images follow all results, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(images, [DIRECT, ADDITIONAL, NESTED]);
+        assert!(
+            matches!(&message.content[0], ContentBlock::ToolResult { loaded_tools, .. } if loaded_tools == &["srv__loaded"])
+        );
+
+        // A row cloned for the UI shares a call but does not duplicate its pixels.
+        direct.call = Some(Box::new(CallRecord {
+            input: serde_json::json!({}),
+            duration: Duration::ZERO,
+            nested_images: vec![source(NESTED)],
+        }));
+        assert_eq!(direct.image_sources().count(), 4);
     }
 
     #[test_case(

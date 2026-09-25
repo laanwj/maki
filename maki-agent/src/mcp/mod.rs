@@ -22,8 +22,8 @@ mod protocol;
 pub mod transport;
 
 pub use protocol::{
-    EXECUTOR_MAX_LINE_BYTES, TOOL_OUTPUT_NOTIFICATION_METHOD, ToolOutputParams, WORKSPACE_METHOD,
-    WorkspaceResult,
+    EXECUTOR_MAX_LINE_BYTES, INSTRUCTIONS_META_KEY, TOOL_OUTPUT_NOTIFICATION_METHOD,
+    ToolOutputParams, WORKSPACE_METHOD, WorkspaceResult,
 };
 
 use std::collections::hash_map::Entry;
@@ -1358,13 +1358,20 @@ pub mod test_support {
     /// Goes through the real `publish` path, so it cannot drift from how the
     /// index is built in production. Tools are named `server.tool`.
     pub fn stub_session(tools: &[(&str, &str)]) -> McpSession {
+        session_with_transport(tools, Arc::new(StubTransport))
+    }
+
+    pub fn session_with_transport(
+        tools: &[(&str, &str)],
+        transport: Arc<dyn McpTransport>,
+    ) -> McpSession {
         let entry = ServerEntry {
             name: "stub".into(),
             config: None,
             transport_kind: "stub",
             origin: PathBuf::new(),
             status: McpServerStatus::Running,
-            transport: Some(Arc::new(StubTransport)),
+            transport: Some(transport),
             tools: tools
                 .iter()
                 .map(|(qualified, description)| McpToolDef {
@@ -1706,7 +1713,10 @@ mod tests {
             Box::pin(async move {
                 self.call_entered.notify_one();
                 let _g = self.call_gate.lock().await;
-                Ok(ToolReply::default())
+                Ok(ToolReply {
+                    text: "ok".into(),
+                    ..Default::default()
+                })
             })
         }
         fn get_prompt<'a>(

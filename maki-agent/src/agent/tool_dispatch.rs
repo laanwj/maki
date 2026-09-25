@@ -25,8 +25,8 @@ use crate::tools::hook::{
 };
 use crate::tools::registry::{BoxFuture, InstalledHook, RegisteredTool, Tool, ToolInvocation};
 use crate::tools::{
-    CallOrigin, FileKey, LocalTool, LocalToolFn, MovedCall, MovedLand, PermissionScopes,
-    ToolAudience, ToolContext, ToolExecResult, ToolLive, truncate_bytes,
+    CallOrigin, FileKey, LocalTool, LocalToolFn, MovedCall, MovedLand, NestedImages,
+    PermissionScopes, ToolAudience, ToolContext, ToolExecResult, ToolLive, truncate_bytes,
 };
 use crate::{
     AgentError, AgentEvent, AgentSeed, CallRecord, TextOutput, ToolDoneEvent, ToolOutput,
@@ -191,9 +191,17 @@ pub async fn run(
             tail.publish(&mut done, moved).await;
         }
     }
+    let nested_images = if origin.is_model() {
+        ctx.nested_images.take()
+    } else {
+        ctx.nested_images
+            .record(done.output.images().iter().cloned());
+        Vec::new()
+    };
     done.call = Some(Box::new(CallRecord {
         input: input.into_owned(),
         duration: took,
+        nested_images,
     }));
     done
 }
@@ -266,7 +274,7 @@ impl OutputPipeline<'_> {
             hook.filter_output(done, input, matches!(filtered, Filtered::Receipt))
                 .await;
         }
-        if self.origin.is_model() {
+        if self.ctx.attach_instructions && self.origin.is_model() {
             attach_call_instructions(self.ctx, done);
         }
         if let (Some(source), Filtered::Final(took)) = (&self.source, filtered) {
@@ -1341,11 +1349,15 @@ async fn execute_mcp_tool(
     // Only a permitted call loads the tool.
     let loaded_tools = mcp.load_called(&tool, origin, ToolDeferral::for_model(&ctx.model));
     let (reply, is_error) = match mcp.call_tool(&tool, input).await {
-        Ok(reply) => (reply, false),
+        Ok(mut reply) => {
+            ctx.call_instructions
+                .record(std::mem::take(&mut reply.instructions));
+            (reply, false)
+        }
         Err(e) => (
             ToolReply {
                 text: e.to_string(),
-                images: Vec::new(),
+                ..Default::default()
             },
             true,
         ),
@@ -1426,6 +1438,7 @@ pub(super) async fn process_tool_calls(
         let tool_ctx = ToolContext {
             tool_use_id: Some(id.clone()),
             call_instructions: CallInstructions::default(),
+            nested_images: NestedImages::default(),
             cancel: scope.cancel().clone(),
             call: Some(Arc::clone(&scope)),
             ..ctx.clone()
@@ -1553,6 +1566,7 @@ mod tests {
         ContentBlock, ImageMediaType, ImageSource, Message, Role, StreamResponse,
     };
     use maki_storage::id::MakiId;
+    use rmcp::model::{Resource, ResourceContents};
     use test_case::test_case;
     use tokio::sync::Mutex as AsyncMutex;
     use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -1563,7 +1577,9 @@ mod tests {
     use crate::call_scope::{MovedTrigger, TaskHome};
     use crate::cancel::CancelToken;
     use crate::live_session::{BACKGROUND_PLAN_WRITE_DENIED, SessionMailbox};
-    use crate::mcp::test_support::stub_session;
+    use crate::mcp::error::McpError;
+    use crate::mcp::test_support::{session_with_transport, stub_session};
+    use crate::mcp::transport::{McpTransport, PromptMessage, ToolReply};
     use crate::mcp::{ToolDeferral, tool_names};
     use crate::permissions::{
         PERMISSION_DENIED_PREFIX, PermissionAnswer, PermissionManager, TaggedAnswer,
@@ -1712,6 +1728,75 @@ mod tests {
 
     fn mcp_ctx(mcp: &McpSession) -> ToolContext {
         with_mcp(stub_ctx(&AgentMode::Build), mcp)
+    }
+
+    struct ReplyTransport(Mutex<Option<Result<ToolReply, McpError>>>);
+
+    impl McpTransport for ReplyTransport {
+        fn call_tool<'a>(
+            &'a self,
+            _name: &'a str,
+            _args: &'a Value,
+        ) -> crate::mcp::transport::BoxFuture<'a, Result<ToolReply, McpError>> {
+            let reply = self
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .expect("scripted MCP reply");
+            Box::pin(async move { reply })
+        }
+
+        fn get_prompt<'a>(
+            &'a self,
+            name: &'a str,
+            _arguments: &'a HashMap<String, String>,
+        ) -> crate::mcp::transport::BoxFuture<'a, Result<Vec<PromptMessage>, McpError>> {
+            Box::pin(async move { Err(McpError::UnknownPrompt { name: name.into() }) })
+        }
+
+        fn list_resources(
+            &self,
+        ) -> crate::mcp::transport::BoxFuture<'_, Result<Vec<Resource>, McpError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn read_resource<'a>(
+            &'a self,
+            _uri: &'a str,
+        ) -> crate::mcp::transport::BoxFuture<'a, Result<Vec<ResourceContents>, McpError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn shutdown<'a>(&'a self) -> crate::mcp::transport::BoxFuture<'a, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    fn replying_mcp(reply: Result<ToolReply, McpError>) -> McpSession {
+        session_with_transport(
+            &[(PROBE_QUALIFIED, "")],
+            Arc::new(ReplyTransport(Mutex::new(Some(reply)))),
+        )
+    }
+
+    fn image_source(media_type: ImageMediaType, data: &'static str) -> ImageSource {
+        ImageSource::new(media_type, Arc::from(data))
+    }
+
+    fn mcp_image_output(image_count: usize) -> ToolReply {
+        const DATA: [&str; 2] = ["aGk=", "aDI="];
+        ToolReply {
+            text: "shot".into(),
+            images: DATA[..image_count]
+                .iter()
+                .map(|data| image_source(ImageMediaType::Png, data))
+                .collect(),
+            instructions: vec![InstructionBlock {
+                path: INSTRUCTION_PATH.into(),
+                content: INSTRUCTION_CONTENT.into(),
+            }],
+        }
     }
 
     fn registered(tool: Arc<dyn Tool>) -> Arc<ToolRegistry> {
@@ -2919,6 +3004,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn model_calls_take_their_nested_images_once_without_losing_later_pixels() {
+        const LATER_IMAGE: &str = "bGF0ZXI=";
+        let mcp = replying_mcp(Ok(mcp_image_output(2)));
+        let mut ctx = mcp_ctx(&mcp);
+        ctx.local_tools = Arc::new(HashMap::from([
+            (
+                PARENT_TOOL.to_owned(),
+                local_tool(ToolAudience::all(), |_, ctx| {
+                    Box::pin(async move {
+                        let child = dispatch_nested(&ctx, PROBE_WIRE, &json!({})).await;
+                        Ok(child.output.as_text())
+                    })
+                }),
+            ),
+            (
+                "plain".to_owned(),
+                local_tool(ToolAudience::all(), |_, _| {
+                    Box::pin(async { Ok("plain".into()) })
+                }),
+            ),
+        ]));
+        let parent = dispatch(&ctx, PARENT_TOOL, &json!({})).await;
+        let nested = &parent.call.as_deref().unwrap().nested_images;
+        assert_eq!(nested.len(), 2);
+        assert!(ctx.nested_images.take().is_empty());
+        assert_eq!(parent.output.instructions().map(<[_]>::len), Some(1));
+
+        ctx.nested_images
+            .record([image_source(ImageMediaType::Png, LATER_IMAGE)]);
+        let next = dispatch(&ctx, "plain", &json!({})).await;
+        let nested = &next.call.as_deref().unwrap().nested_images;
+        assert_eq!(nested.len(), 1);
+        assert_eq!(&*nested[0].data, LATER_IMAGE);
+        assert!(ctx.nested_images.take().is_empty());
+    }
+
+    #[tokio::test]
     async fn nested_call_instructions_surface_once_on_the_model_call() {
         let mut ctx = stub_ctx(&AgentMode::Build);
         ctx.local_tools = Arc::new(HashMap::from([
@@ -3109,6 +3231,82 @@ mod tests {
             vec![PROBE_WIRE],
             "called tool must join the next request"
         );
+    }
+
+    #[test_case(0, 0 ; "text_with_instructions_and_loaded_tools")]
+    #[test_case(1, 1 ; "single_image")]
+    #[test_case(2, 2 ; "multiple_images_in_source_order")]
+    #[tokio::test]
+    async fn mcp_results_keep_images_instructions_and_loaded_tools(
+        image_count: usize,
+        history_image_count: usize,
+    ) {
+        let mcp = replying_mcp(Ok(mcp_image_output(image_count)));
+        let ctx = mcp_ctx(&mcp);
+        let done = dispatch(&ctx, PROBE_WIRE, &json!({})).await;
+        assert!(!done.is_error, "got: {}", done.output.as_text());
+        assert_eq!(done.output.loaded_tools(), [PROBE_WIRE]);
+        assert_eq!(done.output.instructions().map(<[_]>::len), Some(1));
+        assert!(done.output.as_text().starts_with("shot"));
+        assert!(done.output.as_text().contains(INSTRUCTION_CONTENT));
+        assert_eq!(done.output.as_display_text(), "shot");
+        assert_eq!(done.output.images().len(), image_count);
+        assert!(!matches!(&*done.output, ToolOutput::Image { .. }));
+
+        let message = crate::types::tool_results(vec![done]);
+        let images: Vec<_> = message
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Image { source } => Some(&*source.data),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(images.len(), history_image_count);
+        assert!(matches!(
+            message.content[0],
+            ContentBlock::ToolResult { .. }
+        ));
+        if image_count == 0 {
+            assert!(
+                matches!(message.content[0], ContentBlock::ToolResult { ref content, .. } if content.contains(INSTRUCTION_CONTENT))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn nested_mcp_images_go_to_the_shared_sink_without_owning_them() {
+        let mcp = replying_mcp(Ok(mcp_image_output(2)));
+        let ctx = mcp_ctx(&mcp);
+        let done = dispatch_nested(&ctx, PROBE_WIRE, &json!({})).await;
+        assert_eq!(done.output.images().len(), 2);
+        assert!(done.output.instructions().is_none());
+        assert!(done.call.as_deref().unwrap().nested_images.is_empty());
+        let nested = ctx.nested_images.take();
+        assert_eq!(nested.len(), 2);
+        assert_eq!(&*nested[0].data, "aGk=");
+        assert_eq!(&*nested[1].data, "aDI=");
+        assert!(ctx.nested_images.take().is_empty());
+        assert_eq!(ctx.call_instructions.take().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn mcp_errors_have_no_images_or_pending_instructions() {
+        const ERROR_TEXT: &str = "remote failed";
+        let mcp = replying_mcp(Err(McpError::RpcError {
+            server: "srv".into(),
+            code: -1,
+            message: ERROR_TEXT.into(),
+        }));
+        let ctx = mcp_ctx(&mcp);
+        let done = dispatch(&ctx, PROBE_WIRE, &json!({})).await;
+        assert!(done.is_error);
+        assert!(done.output.as_text().contains(ERROR_TEXT));
+        assert!(matches!(&*done.output, ToolOutput::Plain(_)));
+        assert_eq!(done.output.images().len(), 0);
+        assert!(done.output.instructions().is_none());
+        assert!(ctx.call_instructions.take().is_empty());
+        assert!(ctx.nested_images.take().is_empty());
     }
 
     /// `McpSession::new` rebuilds the loaded set from history, which holds no

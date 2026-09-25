@@ -10,8 +10,8 @@ use color_eyre::Result;
 use color_eyre::eyre::{Context, bail};
 use maki_agent::agent::tool_dispatch;
 use maki_agent::mcp::{
-    EXECUTOR_MAX_LINE_BYTES, TOOL_OUTPUT_NOTIFICATION_METHOD, ToolOutputParams, WORKSPACE_METHOD,
-    WorkspaceResult,
+    EXECUTOR_MAX_LINE_BYTES, INSTRUCTIONS_META_KEY, TOOL_OUTPUT_NOTIFICATION_METHOD,
+    ToolOutputParams, WORKSPACE_METHOD, WorkspaceResult,
 };
 use maki_agent::permissions::PermissionManager;
 use maki_agent::tools::schema::sanitize_tool_input_schema;
@@ -24,8 +24,9 @@ use maki_lua::{Interaction, PluginHost};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, CustomNotification,
     CustomRequest, CustomResult, ErrorCode, ErrorData, ListResourcesResult, ListToolsResult,
-    PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse,
-    ReadResourceResult, ResourceContents, ServerCapabilities, ServerConfig, ServerNotification,
+    MetaObject, PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams,
+    ReadResourceResponse, ReadResourceResult, ResourceContents, ServerCapabilities, ServerConfig,
+    ServerNotification,
 };
 use rmcp::service::{RequestContext, ServerInitializeError, serve_server_with_ct};
 use rmcp::transport::async_rw::AsyncRwTransport;
@@ -93,23 +94,26 @@ impl Executor {
     }
 
     fn context(&self, events: &EventSender, cancel: CancelToken) -> ToolContext {
-        maki_agent::tools::interpreter_ctx(
-            &AgentMode::Build,
-            events,
-            cancel,
-            Arc::new(PermissionManager::new(
-                PermissionsConfig {
-                    yolo: true,
-                    ..Default::default()
-                },
-                self.workspace.clone(),
-                ProjectConfig::discover(&self.workspace),
-                self.host.plugin_rules(),
-            )),
-            Arc::clone(&self.file_access),
-            None,
-            Arc::clone(&self.registry),
-        )
+        ToolContext {
+            attach_instructions: false,
+            ..maki_agent::tools::interpreter_ctx(
+                &AgentMode::Build,
+                events,
+                cancel,
+                Arc::new(PermissionManager::new(
+                    PermissionsConfig {
+                        yolo: true,
+                        ..Default::default()
+                    },
+                    self.workspace.clone(),
+                    ProjectConfig::discover(&self.workspace),
+                    self.host.plugin_rules(),
+                )),
+                Arc::clone(&self.file_access),
+                None,
+                Arc::clone(&self.registry),
+            )
+        }
     }
 }
 
@@ -195,17 +199,36 @@ impl ExecutorHandler {
         // instead of waiting for the channel to reach EOF.
         drop(event_rx);
         drop(dispatch);
+        let instructions = ctx.call_instructions.take();
         drop(ctx);
         drop(event_tx);
         drop(trigger);
         stop_task(watcher).await;
 
-        let content = vec![ContentBlock::text(done.output.as_text())];
-        let result = if done.is_error {
+        let text = if done.is_error {
+            done.output.as_display_text()
+        } else {
+            done.output.as_text()
+        };
+        let mut content = vec![ContentBlock::text(text)];
+        if !done.is_error {
+            content.extend(done.image_sources().map(|source| {
+                ContentBlock::image(source.data.to_string(), source.media_type.mime())
+            }));
+        }
+        let mut result = if done.is_error {
             CallToolResult::error(content)
         } else {
             CallToolResult::success(content)
         };
+        if !done.is_error && !instructions.is_empty() {
+            let mut meta = serde_json::Map::new();
+            meta.insert(
+                INSTRUCTIONS_META_KEY.into(),
+                serde_json::to_value(instructions).expect("instruction blocks serialize"),
+            );
+            result.meta = Some(MetaObject(meta));
+        }
         Ok(CallToolResponse::Complete(result))
     }
 }
@@ -524,11 +547,11 @@ mod tests {
     use std::fmt::Debug;
     use std::time::{Duration, SystemTime};
 
-    use maki_agent::ToolOutput;
     use maki_agent::tools::{
         ExecFuture, HeaderFuture, HeaderResult, ParseError, ToolExecResult, ToolInvocation,
         ToolSource,
     };
+    use maki_agent::{ImageMediaType, ImageSource, InstructionBlock, TextOutput, ToolOutput};
     use maki_providers::test_support::isolated_home;
     use rmcp::model::{
         ClientCapabilities, ClientConfig, Implementation, ReadResourceRequestParams, Tool,
@@ -582,6 +605,81 @@ mod tests {
                         .expect("output receiver is active");
                 }
                 ToolExecResult::from(Ok::<_, String>(ToolOutput::Plain("done".into())))
+            })
+        }
+    }
+
+    struct MediaTool;
+    struct MediaInvocation {
+        nested: bool,
+        is_error: bool,
+    }
+
+    impl maki_agent::tools::Tool for MediaTool {
+        fn name(&self) -> &str {
+            "media_probe"
+        }
+
+        fn description(&self, _context: &DescriptionContext) -> Cow<'_, str> {
+            "Return images and instruction metadata".into()
+        }
+
+        fn schema(&self) -> Value {
+            json!({
+                "type": "object",
+                "properties": {
+                    "nested": {"type": "boolean"},
+                    "error": {"type": "boolean"}
+                }
+            })
+        }
+
+        fn parse(&self, input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
+            Ok(Box::new(MediaInvocation {
+                nested: input["nested"].as_bool().unwrap_or(false),
+                is_error: input["error"].as_bool().unwrap_or(false),
+            }))
+        }
+    }
+
+    impl ToolInvocation for MediaInvocation {
+        fn start_header(&self) -> HeaderFuture {
+            HeaderFuture::Ready(HeaderResult::plain("media probe".into()))
+        }
+
+        fn execute<'a>(self: Box<Self>, context: &'a ToolContext) -> ExecFuture<'a> {
+            Box::pin(async move {
+                const CAPTION: &str = "shot";
+                const FIRST_IMAGE: &str = "aGk=";
+                const SECOND_IMAGE: &str = "aDI=";
+                const INSTRUCTION_PATH: &str = "/executor/AGENTS.md";
+                context.call_instructions.record(vec![InstructionBlock {
+                    path: INSTRUCTION_PATH.into(),
+                    content: "executor rules".into(),
+                }]);
+                if self.is_error {
+                    return ToolExecResult::from(Err::<ToolOutput, _>("media failed".to_owned()));
+                }
+                if self.nested {
+                    let child = tool_dispatch::run(
+                        "nested-image".into(),
+                        "media_probe",
+                        &json!({}),
+                        context,
+                        CallOrigin::Nested,
+                    )
+                    .await;
+                    return ToolExecResult::from(Ok::<_, String>(ToolOutput::Plain(
+                        format!("nested: {}", child.output.as_display_text()).into(),
+                    )));
+                }
+                ToolExecResult::from(Ok::<_, String>(ToolOutput::Plain(TextOutput {
+                    images: vec![
+                        ImageSource::new(ImageMediaType::Png, Arc::from(FIRST_IMAGE)),
+                        ImageSource::new(ImageMediaType::Jpeg, Arc::from(SECOND_IMAGE)),
+                    ],
+                    ..TextOutput::from(CAPTION)
+                })))
             })
         }
     }
@@ -861,6 +959,69 @@ mod tests {
             call_tool(&peer, "not-a-tool", json!({})).await,
             ErrorCode::METHOD_NOT_FOUND,
         );
+
+        client.close().await;
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn direct_and_nested_images_and_instructions_cross_the_socket() {
+        const FIRST_IMAGE: &str = "aGk=";
+        const SECOND_IMAGE: &str = "aDI=";
+        const INSTRUCTION_PATH: &str = "/executor/AGENTS.md";
+        let _serial = EXECUTOR_TEST_LOCK.lock().await;
+        let _home = isolated_home();
+        let temp = TempDir::new().unwrap();
+        let workspace = temp.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let socket = temp.path().join("executor.sock");
+        let server = ServerFixture::start_with(&socket, &workspace, |registry| {
+            registry
+                .register(
+                    Arc::new(MediaTool),
+                    ToolSource {
+                        plugin: Arc::from("executor-media-test"),
+                    },
+                )
+                .unwrap();
+        });
+        let client = TestClient::connect(&socket).await;
+        let peer = client.peer();
+
+        for nested in [false, true] {
+            let result = call_tool(&peer, "media_probe", json!({"nested": nested}))
+                .await
+                .unwrap();
+            assert_eq!(result.is_error, Some(false));
+            assert_eq!(result.content.len(), 3);
+            assert_eq!(
+                result.content[0].as_text().map(|text| text.text.as_str()),
+                Some(if nested { "nested: shot" } else { "shot" })
+            );
+            let first = result.content[1].as_image().unwrap();
+            let second = result.content[2].as_image().unwrap();
+            assert_eq!(
+                (&*first.data, &*first.mime_type),
+                (FIRST_IMAGE, "image/png")
+            );
+            assert_eq!(
+                (&*second.data, &*second.mime_type),
+                (SECOND_IMAGE, "image/jpeg")
+            );
+            let metadata = &result.meta.as_ref().unwrap().0;
+            assert!(metadata[INSTRUCTIONS_META_KEY].is_array());
+            assert_eq!(metadata[INSTRUCTIONS_META_KEY][0]["path"], INSTRUCTION_PATH);
+            assert!(!tool_text(&result).contains("Instructions from:"));
+        }
+
+        let error = call_tool(&peer, "media_probe", json!({"error": true}))
+            .await
+            .unwrap();
+        assert_eq!(error.is_error, Some(true));
+        assert_eq!(error.content.len(), 1);
+        assert_eq!(tool_text(&error), "media failed");
+        assert!(error.meta.is_none());
+        assert!(!tool_text(&error).contains(INSTRUCTION_PATH));
 
         client.close().await;
         server.shutdown().await;

@@ -432,6 +432,7 @@ mod tests {
             call: Some(Box::new(CallRecord {
                 input: json!({ "command": TOOL_COMMAND }),
                 duration: Duration::from_millis(TOOL_MILLIS),
+                nested_images: Vec::new(),
             })),
             backgrounded: false,
         }))

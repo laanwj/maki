@@ -20,14 +20,19 @@ use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderName, HeaderValue};
 use reqwest::redirect::{Action, Attempt, Policy};
 use reqwest::{Certificate, Client, ClientBuilder, Error as ReqwestError, StatusCode};
 use rmcp::model::{
-    CallToolRequestParams, ClientCapabilities, ClientConfig, ClientRequest, ConstString,
-    ContentBlock, ErrorCode, ErrorData, GetPromptRequestParams, Implementation, InitializeResult,
+    AudioContent, CallToolRequest, CallToolRequestMethod, CallToolRequestParams,
+    CancelledNotification, CancelledNotificationParam, ClientCapabilities, ClientConfig,
+    ClientNotification, ClientRequest, ConstString, ContentBlock, EmbeddedResource, ErrorCode,
+    ErrorData, GetPromptRequestParams, ImageContent, Implementation, InitializeResult,
     InitializeResultMethod, ListPromptsRequest, ListPromptsRequestMethod, ListResourcesRequest,
-    ListResourcesRequestMethod, ListToolsRequest, ListToolsRequestMethod, PaginatedRequestParams,
-    Prompt, ProtocolVersion, ReadResourceRequest, ReadResourceRequestMethod,
-    ReadResourceRequestParams, Resource, ResourceContents, Role, ServerResult, Tool,
+    ListResourcesRequestMethod, ListToolsRequest, ListToolsRequestMethod, MetaObject,
+    PaginatedRequestParams, Prompt, ProtocolVersion, ReadResourceRequest,
+    ReadResourceRequestMethod, ReadResourceRequestParams, RequestId, Resource, ResourceContents,
+    Role, ServerResult, TextContent, Tool,
 };
-use rmcp::service::{ClientInitializeError, Peer, RunningService};
+use rmcp::service::{
+    ClientInitializeError, Peer, PeerRequestOptions, RequestHandle, RunningService,
+};
 use rmcp::transport::common::http_header::{HEADER_LAST_EVENT_ID, HEADER_SESSION_ID};
 use rmcp::transport::streamable_http_client::{
     StreamableHttpClientTransportConfig, StreamableHttpError,
@@ -37,7 +42,7 @@ use rmcp::transport::{
     StreamableHttpClientTransport,
 };
 use rmcp::{RoleClient, ServiceError, ServiceExt};
-use serde::de::DeserializeOwned;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout, Command};
@@ -48,7 +53,8 @@ use tracing::{info, warn};
 use super::config::{ServerConfig, Transport};
 use super::error::McpError;
 use super::oauth;
-use crate::ChildGuard;
+use super::protocol::INSTRUCTIONS_META_KEY;
+use crate::{ChildGuard, InstructionBlock};
 
 pub(super) const CLIENT_NAME: &str = "maki";
 const TOOL_ERROR_CODE: i64 = -1;
@@ -107,6 +113,50 @@ pub struct Connection {
 struct StdioProcess {
     child: ChildGuard,
     _stderr: AbortOnDropHandle<()>,
+}
+
+/// rmcp drops a response receiver without notifying its peer. Keep the native
+/// request id alive until the response resolves so abandon and timeout both
+/// tell the server to stop working on it.
+struct AbandonedRequestGuard {
+    peer: Peer<RoleClient>,
+    request_id: Option<RequestId>,
+}
+
+impl AbandonedRequestGuard {
+    const REASON: &str = "request abandoned by the caller";
+
+    fn new(handle: &RequestHandle<RoleClient>) -> Self {
+        Self {
+            peer: handle.peer.clone(),
+            request_id: Some(handle.id.clone()),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.request_id.take();
+    }
+}
+
+impl Drop for AbandonedRequestGuard {
+    fn drop(&mut self) {
+        let Some(request_id) = self.request_id.take() else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let peer = self.peer.clone();
+        runtime.spawn(async move {
+            let notification = CancelledNotification::new(CancelledNotificationParam::new(
+                Some(request_id),
+                Some(Self::REASON.to_owned()),
+            ));
+            let _ = peer
+                .send_notification(ClientNotification::CancelledNotification(notification))
+                .await;
+        });
+    }
 }
 
 /// `startup_timeout` bounds the handshake and each listing, `timeout` every
@@ -292,9 +342,40 @@ impl McpTransport for Connection {
             if let Value::Object(arguments) = args {
                 params = params.with_arguments(arguments.clone());
             }
-            let result = self.request(self.peer.call_tool(params)).await?;
-            let reply = ToolReply::from(result.content).or_structured(result.structured_content);
-            if result.is_error == Some(true) {
+            let request = ClientRequest::CallToolRequest(CallToolRequest::new(params));
+            let result = self
+                .request(async {
+                    let handle = self
+                        .peer
+                        .send_cancellable_request(request, PeerRequestOptions::no_options())
+                        .await?;
+                    let mut abandoned = AbandonedRequestGuard::new(&handle);
+                    let result = handle.await_response().await;
+                    abandoned.disarm();
+                    result
+                })
+                .await?;
+            let parsed: RawCallToolResult = match &result {
+                ServerResult::CallToolResult(_) | ServerResult::CustomResult(_) => {
+                    reparse(&self.name, CallToolRequestMethod::VALUE, &result)?
+                }
+                other => {
+                    return Err(McpError::InvalidReply {
+                        server: self.name.to_string(),
+                        method: CallToolRequestMethod::VALUE,
+                        reason: format!("expected a tools/call result, got {other:?}"),
+                    });
+                }
+            };
+            let is_error = parsed.is_error;
+            let reply = parsed
+                .into_reply()
+                .map_err(|error| McpError::InvalidReply {
+                    server: self.name.to_string(),
+                    method: CallToolRequestMethod::VALUE,
+                    reason: format!("_meta.maki.instructions: {error}"),
+                })?;
+            if is_error {
                 return Err(McpError::RpcError {
                     server: self.name.to_string(),
                     code: TOOL_ERROR_CODE,
@@ -305,6 +386,8 @@ impl McpTransport for Connection {
                 server = &*self.name,
                 tool = name,
                 duration_ms = start.elapsed().as_millis() as u64,
+                image_count = reply.images.len(),
+                has_image = !reply.images.is_empty(),
                 "MCP tools/call response"
             );
             Ok(reply)
@@ -641,6 +724,7 @@ fn reparse<T: DeserializeOwned>(
 pub struct ToolReply {
     pub text: String,
     pub images: Vec<ImageSource>,
+    pub instructions: Vec<InstructionBlock>,
 }
 
 impl ToolReply {
@@ -690,10 +774,74 @@ impl From<Vec<ContentBlock>> for ToolReply {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        Self { text, images }
+        Self {
+            text,
+            images,
+            instructions: Vec::new(),
+        }
     }
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum CallToolContent {
+    Text(TextContent),
+    Image(ImageContent),
+    Audio(AudioContent),
+    Resource(EmbeddedResource),
+    ResourceLink(Resource),
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawCallToolResult {
+    #[serde(default)]
+    content: Vec<CallToolContent>,
+    #[serde(default, rename = "isError")]
+    is_error: bool,
+    #[serde(default, rename = "_meta")]
+    meta: Option<MetaObject>,
+    #[serde(
+        default,
+        rename = "structuredContent",
+        deserialize_with = "deserialize_present_value"
+    )]
+    structured_content: Option<Value>,
+}
+
+fn deserialize_present_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
+}
+
+impl RawCallToolResult {
+    fn into_reply(self) -> Result<ToolReply, serde_json::Error> {
+        let instructions = self
+            .meta
+            .and_then(|meta| meta.0.get(INSTRUCTIONS_META_KEY).cloned())
+            .map(serde_json::from_value)
+            .transpose()?
+            .unwrap_or_default();
+        let content: Vec<ContentBlock> = self
+            .content
+            .into_iter()
+            .filter_map(|block| match block {
+                CallToolContent::Text(content) => Some(ContentBlock::Text(content)),
+                CallToolContent::Image(content) => Some(ContentBlock::Image(content)),
+                CallToolContent::Audio(content) => Some(ContentBlock::Audio(content)),
+                CallToolContent::Resource(content) => Some(ContentBlock::Resource(content)),
+                CallToolContent::ResourceLink(content) => Some(ContentBlock::ResourceLink(content)),
+                CallToolContent::Unknown => None,
+            })
+            .collect();
+        let mut reply = ToolReply::from(content).or_structured(self.structured_content);
+        reply.instructions = instructions;
+        Ok(reply)
+    }
+}
 fn start_failed(server: &str, reason: impl ToString) -> McpError {
     McpError::StartFailed {
         server: server.into(),
@@ -787,9 +935,11 @@ mod tests {
     use std::io::{BufRead, BufReader as StdBufReader, Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::channel;
     use std::thread;
 
+    use maki_providers::ImageMediaType;
     use maki_storage::auth::{McpAuthData, OAuthTokens, load_mcp_auth, now_millis, save_mcp_auth};
     use rmcp::transport::auth::AuthorizationMetadata;
     use serde_json::json;
@@ -1091,6 +1241,150 @@ mod tests {
         let structured = serde_json::from_str(STRUCTURED_TEXT).unwrap();
         let reply = ToolReply::from(content).or_structured(Some(structured));
         assert_eq!(reply.text, text);
+    }
+
+    #[test_case(json!({}), "" ; "absent")]
+    #[test_case(json!({"structuredContent": null}), "null" ; "explicit_null")]
+    #[test_case(json!({"structuredContent": {"answer": 42}}), "{\"answer\":42}" ; "value")]
+    fn raw_tool_result_preserves_structured_content_presence(raw: Value, text: &str) {
+        let raw: RawCallToolResult = serde_json::from_value(raw).unwrap();
+        assert_eq!(raw.into_reply().unwrap().text, text);
+    }
+
+    #[tokio::test]
+    async fn one_raw_tool_call_keeps_text_images_and_instruction_metadata() {
+        const FIRST_TEXT: &str = "before";
+        const SECOND_TEXT: &str = "after";
+        const FIRST_IMAGE: &str = "aGk=";
+        const SECOND_IMAGE: &str = "aDI=";
+        const INSTRUCTION_PATH: &str = "/srv/AGENTS.md";
+        const INSTRUCTION: &str = "follow the local rules";
+        let calls = Arc::new(AtomicUsize::new(0));
+        let base = spawn_server({
+            let calls = Arc::clone(&calls);
+            move |req| {
+                if req.body["method"] != "tools/call" {
+                    return mcp_reply(req);
+                }
+                calls.fetch_add(1, Ordering::SeqCst);
+                rpc_result(
+                    &req.body["id"],
+                    json!({
+                        "content": [
+                            {"type": "text", "text": FIRST_TEXT},
+                            {"type": "future", "opaque": true},
+                            {"type": "image", "data": FIRST_IMAGE, "mimeType": "image/png"},
+                            {"type": "audio", "data": "AAE=", "mimeType": "audio/wav"},
+                            {"type": "image", "data": "ignored", "mimeType": "image/svg+xml"},
+                            {"type": "text", "text": SECOND_TEXT},
+                            {"type": "image", "data": SECOND_IMAGE, "mimeType": "image/webp"}
+                        ],
+                        "_meta": {"maki.instructions": [{
+                            "path": INSTRUCTION_PATH,
+                            "content": INSTRUCTION
+                        }]}
+                    }),
+                )
+            }
+        });
+
+        let output = async {
+            let connection = connect(&http_config(&base, &[]), None).await?;
+            connection.call_tool("echo", &json!({})).await
+        }
+        .await
+        .unwrap();
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            output.text,
+            format!(
+                "{FIRST_TEXT}\n{IMAGE_PLACEHOLDER}\n[audio/wav omitted]\n[image/svg+xml omitted]\n{SECOND_TEXT}\n{IMAGE_PLACEHOLDER}"
+            )
+        );
+        assert_eq!(output.images.len(), 2);
+        assert_eq!(output.images[0].media_type, ImageMediaType::Png);
+        assert_eq!(&*output.images[0].data, FIRST_IMAGE);
+        assert_eq!(output.images[1].media_type, ImageMediaType::Webp);
+        assert_eq!(&*output.images[1].data, SECOND_IMAGE);
+        assert_eq!(output.instructions.len(), 1);
+        assert_eq!(output.instructions[0].path, INSTRUCTION_PATH);
+        assert_eq!(output.instructions[0].content, INSTRUCTION);
+    }
+
+    #[tokio::test]
+    async fn tool_error_has_only_text_and_no_pixels_or_instructions() {
+        const ERROR_TEXT: &str = "failed\n[image]\nreason";
+        const HIDDEN_INSTRUCTION: &str = "/private/AGENTS.md";
+        const HIDDEN_IMAGE: &str = "aGlkZGVu";
+        let base = spawn_server(|req| {
+            if req.body["method"] == "tools/call" {
+                return rpc_result(
+                    &req.body["id"],
+                    json!({
+                        "content": [
+                            {"type": "text", "text": "failed"},
+                            {"type": "image", "data": HIDDEN_IMAGE, "mimeType": "image/png"},
+                            {"type": "text", "text": "reason"}
+                        ],
+                        "isError": true,
+                        "_meta": {"maki.instructions": [{
+                            "path": HIDDEN_INSTRUCTION,
+                            "content": "must not leak"
+                        }]}
+                    }),
+                );
+            }
+            mcp_reply(req)
+        });
+
+        let error = async {
+            let connection = connect(&http_config(&base, &[]), None).await?;
+            connection.call_tool("echo", &json!({})).await
+        }
+        .await
+        .unwrap_err();
+        let McpError::RpcError { code, message, .. } = error else {
+            panic!("expected tool RpcError");
+        };
+        assert_eq!(code, TOOL_ERROR_CODE);
+        assert_eq!(message, ERROR_TEXT);
+        assert!(!message.contains(HIDDEN_IMAGE));
+        assert!(!message.contains(HIDDEN_INSTRUCTION));
+    }
+
+    #[tokio::test]
+    async fn malformed_known_content_is_invalid_without_retrying_the_tool() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let base = spawn_server({
+            let calls = Arc::clone(&calls);
+            move |req| {
+                if req.body["method"] == "tools/call" {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    return rpc_result(
+                        &req.body["id"],
+                        json!({"content": [
+                            {"type": "text", "text": "before"},
+                            {"type": "image", "data": "aGk="},
+                            {"type": "text", "text": "after"}
+                        ]}),
+                    );
+                }
+                mcp_reply(req)
+            }
+        });
+        let result = async {
+            let connection = connect(&http_config(&base, &[]), None).await?;
+            connection.call_tool("echo", &json!({})).await
+        }
+        .await;
+        let Err(McpError::InvalidReply { method, reason, .. }) = result else {
+            panic!("expected InvalidReply");
+        };
+        assert_eq!(method, CallToolRequestMethod::VALUE);
+        assert!(reason.contains("mimeType"), "got: {reason}");
+        assert!(reason.contains("content"), "got: {reason}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

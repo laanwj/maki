@@ -31,7 +31,7 @@ use std::env;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 use std::time::{Duration, SystemTime};
 
 use ignore::WalkBuilder;
@@ -49,9 +49,9 @@ use crate::permissions::PermissionManager;
 use crate::prompt::ResolvedPrompts;
 use crate::{AgentConfig, AgentMode, EventSender, RunLedger, SharedBuf};
 use maki_config::{ModelPolicy, ToolOutputLines};
-use maki_providers::Model;
 use maki_providers::RequestOptions;
 use maki_providers::provider::Provider;
+use maki_providers::{ImageSource, Model};
 use maki_storage::id::{MakiId, SessionRef};
 
 pub(crate) const TOOL_NAME_FIELD: &str = "name";
@@ -368,6 +368,25 @@ where
     }
 }
 
+/// Image sources produced anywhere below one outer dispatch.
+#[derive(Clone, Default)]
+pub struct NestedImages(Arc<StdMutex<Vec<ImageSource>>>);
+
+impl NestedImages {
+    pub fn record(&self, images: impl IntoIterator<Item = ImageSource>) {
+        let mut found = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        for image in images {
+            if !found.contains(&image) {
+                found.push(image);
+            }
+        }
+    }
+
+    pub fn take(&self) -> Vec<ImageSource> {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
 #[derive(Clone)]
 pub struct ToolContext {
     pub provider: Arc<dyn Provider>,
@@ -402,6 +421,9 @@ pub struct ToolContext {
     pub instruction_files: Arc<Vec<String>>,
     /// Per model call, shared with its nested calls.
     pub call_instructions: CallInstructions,
+    pub nested_images: NestedImages,
+    /// Executor results carry instructions in metadata rather than flattened text.
+    pub attach_instructions: bool,
     /// The model call this context serves, shared by its nested calls. `None`
     /// outside a model call (one-shots, plugin-opened sessions).
     pub call: Option<Arc<CallScope>>,
@@ -683,6 +705,8 @@ pub fn interpreter_ctx(
         loaded_instructions: LoadedInstructions::new(),
         instruction_files: Arc::new(default_instruction_files()),
         call_instructions: CallInstructions::default(),
+        nested_images: NestedImages::default(),
+        attach_instructions: true,
         call: None,
         mailbox: None,
         cancel,
@@ -1391,6 +1415,27 @@ mod tests {
             err.contains("invalid glob pattern"),
             "expected 'invalid glob pattern', got: {err}"
         );
+    }
+
+    #[test]
+    fn nested_images_dedup_identical_pixels_and_take_empties_the_shared_sink() {
+        use maki_providers::ImageMediaType::{Jpeg, Png};
+
+        let sink = NestedImages::default();
+        let first = ImageSource::new(Png, Arc::from("aGk="));
+        let same_pixels = first.clone();
+        let same_bytes_other_type = ImageSource::new(Jpeg, Arc::from("aGk="));
+        let second = ImageSource::new(Png, Arc::from("aDI="));
+        sink.record([first.clone(), same_pixels, same_bytes_other_type.clone()]);
+        let clone = sink.clone();
+        clone.record([first, second.clone(), second.clone()]);
+
+        let images = sink.take();
+        assert_eq!(images.len(), 3);
+        assert_eq!(images[0].media_type, Png);
+        assert_eq!(images[1], same_bytes_other_type);
+        assert_eq!(images[2], second);
+        assert!(clone.take().is_empty());
     }
 
     #[test]

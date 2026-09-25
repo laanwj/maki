@@ -12566,6 +12566,7 @@ fn a_moved_call_task_counts_from_the_call_start() {
     receipt.call = Some(Box::new(CallRecord {
         input: serde_json::json!({}),
         duration: RAN_BEFORE_MOVE,
+        nested_images: Vec::new(),
     }));
     app.update(agent_msg(AgentEvent::ToolDone(receipt)));
 

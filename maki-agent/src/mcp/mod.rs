@@ -18,7 +18,13 @@
 pub mod config;
 pub mod error;
 pub mod oauth;
+mod protocol;
 pub mod transport;
+
+pub use protocol::{
+    EXECUTOR_MAX_LINE_BYTES, TOOL_OUTPUT_NOTIFICATION_METHOD, ToolOutputParams, WORKSPACE_METHOD,
+    WorkspaceResult,
+};
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};

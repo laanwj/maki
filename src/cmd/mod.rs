@@ -1,5 +1,7 @@
 mod acp;
 mod migrate;
+#[cfg(unix)]
+mod serve;
 mod session;
 mod subcmd;
 mod tui;
@@ -285,6 +287,10 @@ pub async fn dispatch(mut cli: Cli) -> Result<()> {
         }
         Some(Command::Acp { model, yolo }) => {
             acp::run(&cli, model, yolo, trust_mode, legacy_notice).await?;
+        }
+        #[cfg(unix)]
+        Some(Command::Serve { socket, workspace }) => {
+            serve::run(socket, workspace).await?;
         }
         Some(Command::Migrate { action }) => match action {
             MigrateAction::Xdg => migrate::xdg()?,

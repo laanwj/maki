@@ -1,0 +1,17 @@
+---
+source: src/cli.rs
+expression: command.render_long_help()
+---
+Serve workspace tools to another maki process over a Unix socket
+
+Usage: maki serve [OPTIONS] --socket <PATH>
+
+Options:
+      --socket <PATH>
+          Unix socket to create
+
+      --workspace <DIR>
+          Workspace to expose (created if missing; defaults to the current directory)
+
+  -h, --help
+          Print help

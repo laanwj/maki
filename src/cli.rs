@@ -446,6 +446,16 @@ pub enum Command {
         #[arg(long)]
         yolo: bool,
     },
+    /// Serve workspace tools to another maki process over a Unix socket
+    #[cfg(unix)]
+    Serve {
+        /// Unix socket to create
+        #[arg(long, value_name = "PATH")]
+        socket: PathBuf,
+        /// Workspace to expose (created if missing; defaults to the current directory)
+        #[arg(long, value_name = "DIR")]
+        workspace: Option<PathBuf>,
+    },
     /// Show the rendered system prompt or tool definitions
     Prompt(PromptArgs),
     /// Data migration utilities

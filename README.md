@@ -56,7 +56,7 @@ The whole conversation is re-sent to the model on every turn, so anything that l
 
 * Sensible permission system - when the agent runs `git diff && rm -rf /`, what do you think will happen in your current coding agent? It will treat it as `git *`. Maki uses tree-sitter to parse the bash command and figure out the permissions requested are `git *` and `rm *`. Disable using `--yolo`.
 * Folder trust - a repo you just cloned can ship a `.maki/` dir with an `init.lua`, MCP servers and a `.env`. None of it loads until you trust the folder. Its permission `deny` rules apply anyway, so a repo can only make the agent more restricted. See [Folder Trust](https://maki.sh/docs/folder-trust/).
-* SSRF protection on `webfetch` calls.
+* SSRF protection on `webfetch` calls (a split executor answers to its host's own network policy instead).
 
 ### Lua plugins
 

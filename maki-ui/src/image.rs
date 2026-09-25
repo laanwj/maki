@@ -11,20 +11,8 @@ pub(crate) const MAX_IMAGE_PIXELS: usize = 8_000_000;
 pub(crate) const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 const FILE_TOO_LARGE_MSG: &str = "Image file exceeds 20MB limit";
 
-const IMAGE_EXTENSIONS: &[(&str, ImageMediaType)] = &[
-    ("png", ImageMediaType::Png),
-    ("jpg", ImageMediaType::Jpeg),
-    ("jpeg", ImageMediaType::Jpeg),
-    ("gif", ImageMediaType::Gif),
-    ("webp", ImageMediaType::Webp),
-];
-
 pub fn media_type_for(path: &Path) -> Option<ImageMediaType> {
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    IMAGE_EXTENSIONS
-        .iter()
-        .find(|(e, _)| *e == ext)
-        .map(|&(_, mt)| mt)
+    ImageMediaType::from_path(path)
 }
 
 pub(crate) fn try_parse_image_path(text: &str) -> Option<(PathBuf, ImageMediaType)> {

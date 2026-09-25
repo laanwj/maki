@@ -6,13 +6,14 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use color_eyre::Result;
-use color_eyre::eyre::Context;
+use color_eyre::eyre::{Context, eyre};
 
 use maki_agent::command::{self, CustomCommand};
+use maki_agent::mcp;
 use maki_agent::tools::ToolRegistry;
 use maki_config::project::{self, ProjectDecision, TrustAnswer, TrustMode, policy_grant};
 use maki_config::{Config, ProjectConfig, load_env_files, load_permissions};
-use maki_lua::{InitFiles, Interaction, PackPlan, PackReport, PluginHost};
+use maki_lua::{HostRole, InitFiles, Interaction, PackPlan, PackReport, PluginHost};
 use maki_providers::model::Model;
 use maki_storage::StateDir;
 use maki_ui::{OpenSession, RunOutcome};
@@ -35,6 +36,12 @@ struct Stack {
     commands: Vec<CustomCommand>,
     model: Model,
     needs_login: bool,
+}
+
+#[derive(Debug)]
+struct PreparedRuntime {
+    executor: Option<(std::path::PathBuf, mcp::push::ExecutorPush)>,
+    session_cwd: String,
 }
 
 impl Stack {
@@ -140,8 +147,20 @@ async fn build_stack(
     fallback: Option<(Config, Model)>,
 ) -> Result<(Stack, Vec<String>)> {
     let cli = launch.cli;
-    let mut plugin_host = PluginHost::start(
+    let socket_override =
+        mcp::config::executor_socket_override_from_env(cli.executor_socket.clone());
+    let (mut mcp_config, _) = mcp::config::load_config(launch.cwd, trust.project_config.clone());
+    let split = mcp::config::prepare_executor_socket(&mut mcp_config, socket_override)
+        .context("resolve executor socket")?
+        .is_some();
+    let role = if split {
+        HostRole::Brain
+    } else {
+        HostRole::SingleProcess
+    };
+    let mut plugin_host = PluginHost::with_role(
         Arc::clone(ToolRegistry::global_arc()),
+        role,
         launch.interaction,
         !cli.no_jit,
     )
@@ -171,6 +190,12 @@ async fn build_stack(
         },
     )
     .await?;
+    if split {
+        plugin_host
+            .load_brain_plan_tools(&config.plugins)
+            .context("load split plan tools")?;
+        warnings.extend(plugin_host.take_key_warning());
+    }
 
     let commands = discover_commands(cli.no_commands, launch.cwd);
 
@@ -203,6 +228,56 @@ async fn build_stack(
         },
         super::sanitize_warnings(&warnings),
     ))
+}
+
+async fn prepare_runtime(
+    launch: &Launch<'_>,
+    trust: &ProjectDecision,
+    config: &Config,
+) -> Result<PreparedRuntime> {
+    let executor = mcp::split_declaration(
+        launch.cwd,
+        config,
+        &trust.project_config,
+        mcp::config::executor_socket_override_from_env(launch.cli.executor_socket.clone()),
+    )
+    .map_err(|error| eyre!("invalid executor split configuration: {error}"))?;
+    if let Some((_, push)) = &executor {
+        maki_lua::check_plugin_sources(push)
+            .map_err(|error| eyre!("executor plugin failed to parse:\n{error}"))?;
+    }
+    let session_cwd = match &executor {
+        Some((socket, _)) => {
+            let workspace = mcp::probe_executor_workspace(socket)
+                .await
+                .map_err(|error| {
+                    eyre!(
+                        "{error}; start the executor first with `maki serve --socket {}`",
+                        socket.display()
+                    )
+                })?;
+            if !Path::new(&workspace).is_absolute() {
+                return Err(eyre!(
+                    "executor at {} returned a non-canonical workspace {workspace:?}",
+                    socket.display()
+                ));
+            }
+            workspace
+        }
+        None => launch.cwd.to_string_lossy().into_owned(),
+    };
+    Ok(PreparedRuntime {
+        executor,
+        session_cwd,
+    })
+}
+
+fn log_project<'a>(prepared: &'a PreparedRuntime, trust: &'a ProjectDecision) -> &'a Path {
+    if prepared.executor.is_some() {
+        Path::new(&prepared.session_cwd)
+    } else {
+        trust.project_config.config_root()
+    }
 }
 
 /// The tab a run opens on. Which session that is lives in [`crate::resume`],
@@ -362,11 +437,6 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
         None => startup_warnings.extend(trust.state.restricted_warning()),
     }
 
-    setup::init_logging(&stack.config.storage, trust.project_config.config_root());
-    setup::init_telemetry(&stack.config.telemetry);
-    setup::install_panic_log_hook();
-    setup::warn_ignored_provider_fields();
-
     // Discovery runs before logging is initialized, so a package problem has
     // no log to reach either. The TUI shows these in its first generation; a
     // mode that never opens the UI has to report them here or a broken
@@ -383,8 +453,17 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
     // Resolved before the modes diverge, so `--print`, the SDK and the UI
     // cannot pick different sessions, different ids or a different cwd to look
     // in, and all three report the same start to telemetry.
-    let cwd_str = cwd.to_string_lossy().into_owned();
-    let resolved = resume::resolve(&cli, &cwd_str, &storage)?;
+    let prepared = prepare_runtime(&launch, &trust, &stack.config).await?;
+    let mut log_sink = setup::init_logging(&stack.config.storage, log_project(&prepared, &trust));
+    let PreparedRuntime {
+        executor: mut split,
+        mut session_cwd,
+    } = prepared;
+    setup::init_telemetry(&stack.config.telemetry);
+    setup::install_panic_log_hook();
+    setup::warn_ignored_provider_fields();
+
+    let resolved = resume::resolve(&cli, &session_cwd, &storage)?;
     setup::report_session_start(resolved.start_type, Some(&resolved.id));
 
     if cli.is_sdk_mode() {
@@ -409,6 +488,9 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
             plugin_rules: stack.plugin_host.plugin_rules(),
             lua_handle: stack.plugin_host.event_handle(),
             project_config: trust.project_config.clone(),
+            executor: split,
+            session_cwd,
+            log_sink: log_sink.clone(),
         })
         .await
         .context("run sdk mode")?;
@@ -441,6 +523,9 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
             resumed,
             claim,
             background_wait,
+            executor: split,
+            session_cwd,
+            log_sink: log_sink.clone(),
         })
         .await
         .context("run print mode")?;
@@ -454,7 +539,7 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
         resolved,
         &stack.model.spec(),
         cli.model.is_some(),
-        &cwd_str,
+        &session_cwd,
     )];
     let mut focused = 0;
     let mut handed_over = Vec::new();
@@ -524,6 +609,11 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
                 trust: trust.state.clone(),
                 handed_over: std::mem::take(&mut handed_over),
                 host_prompt: cli.host_prompt(),
+                executor_cwd: split
+                    .as_ref()
+                    .map(|_| std::path::PathBuf::from(&session_cwd)),
+                executor: split.clone(),
+                log_sink: log_sink.clone(),
             },
             initial_prompt.take(),
         )
@@ -579,11 +669,25 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
                     Some(last_good),
                 )
                 .await?;
+                let prepared = prepare_runtime(&launch, &trust, &new_stack.config).await?;
+                log_sink = setup::retarget_logging(
+                    log_sink.as_ref(),
+                    &new_stack.config.storage,
+                    log_project(&prepared, &trust),
+                );
+                let workspace_changed = session_cwd != prepared.session_cwd;
+                session_cwd = prepared.session_cwd;
+                split = prepared.executor;
                 tabs = reloaded;
+                if workspace_changed {
+                    for OpenSession { session, .. } in &mut tabs {
+                        session.cwd.clone_from(&session_cwd);
+                    }
+                }
                 if tabs.is_empty() {
                     let replacement = Resolved::fresh(&storage);
                     setup::report_session_start(replacement.start_type, Some(&replacement.id));
-                    tabs.push(replacement.into_session(&new_stack.model.spec(), &cwd_str));
+                    tabs.push(replacement.into_session(&new_stack.model.spec(), &session_cwd));
                 }
                 stack = new_stack;
                 if let Some(report) = pack_report {
@@ -817,6 +921,130 @@ mod tests {
             vec![STORED_MESSAGE]
         );
         assert_eq!(session.model, expected_spec);
+    }
+
+    #[tokio::test]
+    async fn every_runtime_preparation_reads_and_probes_the_current_executor() {
+        use serde_json::{Value, json};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        fn serve_workspace(socket: &Path, workspace: &Path) {
+            let listener = UnixListener::bind(socket).unwrap();
+            let workspace = workspace.to_string_lossy().into_owned();
+            tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                let mut lines = BufReader::new(read).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let request: Value = serde_json::from_str(&line).unwrap();
+                    let response = match request["method"].as_str() {
+                        Some("initialize") => Some(json!({
+                            "jsonrpc": "2.0",
+                            "id": request["id"],
+                            "result": {
+                                "protocolVersion": request["params"]["protocolVersion"],
+                                "capabilities": {},
+                                "serverInfo": {"name": "probe", "version": "1"},
+                            },
+                        })),
+                        Some(mcp::WORKSPACE_METHOD) => Some(json!({
+                            "jsonrpc": "2.0",
+                            "id": request["id"],
+                            "result": {"cwd": workspace},
+                        })),
+                        Some("notifications/initialized") | None => None,
+                        Some(_) => Some(json!({
+                            "jsonrpc": "2.0",
+                            "id": request["id"],
+                            "error": {"code": -32601, "message": "unexpected request"},
+                        })),
+                    };
+                    if let Some(response) = response {
+                        let mut bytes = serde_json::to_vec(&response).unwrap();
+                        bytes.push(b'\n');
+                        write.write_all(&bytes).await.unwrap();
+                    }
+                }
+            });
+        }
+
+        let _home = maki_providers::test_support::isolated_home();
+        let dir = tempdir().unwrap();
+        let brain = dir.path().join("brain");
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        for path in [&brain, &first, &second] {
+            fs::create_dir_all(path).unwrap();
+        }
+        let first_socket = dir.path().join("first.sock");
+        let second_socket = dir.path().join("second.sock");
+        serve_workspace(&first_socket, &first);
+        serve_workspace(&second_socket, &second);
+        let config_dir = maki_storage::paths::config_dir().unwrap();
+        fs::create_dir_all(&config_dir).unwrap();
+        let mcp_config = config_dir.join("mcp.toml");
+        fs::write(
+            &mcp_config,
+            format!("[mcp.executor]\npath = {:?}\n", first_socket),
+        )
+        .unwrap();
+
+        let cli = Cli::parse_from(["maki"]);
+        let storage = StateDir::from_path(dir.path().join("state"));
+        let launch = Launch {
+            cli: &cli,
+            cwd: &brain,
+            storage: &storage,
+            interaction: Interaction::None,
+        };
+        let trust = project::resolve_noninteractive(&brain, TrustMode::Session);
+        let config = test_config();
+        let prepared = prepare_runtime(&launch, &trust, &config).await.unwrap();
+        assert_eq!(
+            prepared.session_cwd,
+            first.canonicalize().unwrap().to_string_lossy()
+        );
+        assert_eq!(
+            prepared.executor.as_ref().map(|(socket, _)| socket),
+            Some(&first_socket)
+        );
+
+        fs::write(
+            &mcp_config,
+            format!("[mcp.executor]\npath = {:?}\n", second_socket),
+        )
+        .unwrap();
+        let prepared = prepare_runtime(&launch, &trust, &config).await.unwrap();
+        assert_eq!(
+            prepared.session_cwd,
+            second.canonicalize().unwrap().to_string_lossy()
+        );
+        assert_eq!(
+            prepared.executor.as_ref().map(|(socket, _)| socket),
+            Some(&second_socket)
+        );
+
+        fs::write(
+            &mcp_config,
+            format!(
+                "[mcp.executor]\npath = {:?}\nenabled = false\n",
+                second_socket
+            ),
+        )
+        .unwrap();
+        let prepared = prepare_runtime(&launch, &trust, &config).await.unwrap();
+        assert!(prepared.executor.is_none());
+        assert_eq!(prepared.session_cwd, brain.to_string_lossy());
+
+        let dead = dir.path().join("dead.sock");
+        fs::write(&mcp_config, format!("[mcp.executor]\npath = {:?}\n", dead)).unwrap();
+        let error = prepare_runtime(&launch, &trust, &config)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("executor at"), "{error}");
+        assert!(error.contains("dead.sock"), "{error}");
     }
 
     /// A fresh tab opens on the startup spec, which already folded in

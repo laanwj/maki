@@ -2,6 +2,9 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum McpError {
+    #[error("operation cancelled")]
+    Cancelled,
+
     #[error("server {server} failed to start: {reason}")]
     StartFailed { server: String, reason: String },
 

@@ -13,6 +13,7 @@ pub mod language;
 mod loader;
 mod pack;
 pub(crate) mod plugin_permissions;
+pub mod role;
 mod runtime;
 pub mod session_snapshot;
 
@@ -47,6 +48,7 @@ pub use key::{Key, PASTE, RESERVED_KEYS, is_reserved};
 pub use key_lint::KEY_WARNING;
 pub use loader::{
     EventHandle, InitFiles, PERMISSION_NAME_WARNING, PluginHost, SKIPPED_PLUGIN_WARNING,
+    check_plugin_sources,
 };
 pub use maki_agent::SessionEndReason;
 pub use pack::{
@@ -58,6 +60,7 @@ pub use pack::{
 pub use plugin_permissions::{
     Missing, Permission, PluginPermissions, PluginReach, Requested, SENDS_PROMPT,
 };
+pub use role::{HostRole, PluginRole};
 pub use runtime::{
     KILL_GRACE, MAX_INFLIGHT_TOOLS, MoveOutcome, PLAN_FORM_SLOT_DEADLINE,
     PLAN_ROW_HANDLER_DEADLINE, RestoreItem, RestoreReason, SLICE_WARN, WARM_TOOL_BYTES,

@@ -756,7 +756,7 @@ pub async fn prompt(
 
     let (host, config) = super::cli_stack(no_plugins, no_jit, trust_mode).await?;
 
-    let vars = template::env_vars();
+    let vars = template::env_vars(None);
     let reg = ToolRegistry::global_arc();
 
     if tools {

@@ -216,7 +216,12 @@ impl LiveFrame {
     pub(crate) fn build(tools: RequestTools, mcp: Option<&McpSession>, model: &Model) -> Self {
         let mut wire = tools.definitions().clone();
         if let Some(mcp) = mcp {
-            mcp.extend_tools(&mut wire, ToolDeferral::for_model(model));
+            mcp.extend_tools_filtered(
+                &mut wire,
+                ToolDeferral::for_model(model),
+                tools.executor_audience(),
+                tools.executor_filter(),
+            );
         }
         Self {
             tools,
@@ -254,7 +259,12 @@ impl LiveFrame {
         deferral: ToolDeferral,
     ) -> &[Value] {
         let before = self.wire.as_array().map_or(0, Vec::len);
-        mcp.append_late_tools(Arc::make_mut(&mut self.wire), deferral);
+        mcp.append_late_tools_filtered(
+            Arc::make_mut(&mut self.wire),
+            deferral,
+            self.tools.executor_audience(),
+            self.tools.executor_filter(),
+        );
         self.wire.as_array().map_or(&[], |wire| &wire[before..])
     }
 }

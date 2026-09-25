@@ -48,6 +48,18 @@ pub enum PluginError {
     HostDead,
     #[error("bundled plugin {plugin} has an unusable plugin.toml: {message}")]
     BundledManifest { plugin: String, message: String },
+    #[error("plugin {plugin} has an invalid role in plugin.toml: {message}")]
+    InvalidRole { plugin: String, message: String },
+    #[error("plugin {plugin} does not declare a role in plugin.toml (required in split mode)")]
+    RoleRequired { plugin: String },
+    #[error("{host}-role host cannot load plugin {plugin} (declared role: {declared})")]
+    RoleMismatch {
+        host: String,
+        plugin: String,
+        declared: String,
+    },
+    #[error("plugin {plugin} has invalid annotations: {message}")]
+    InvalidAnnotations { plugin: String, message: String },
     #[error("package {name} at {path} has no plugin/*.lua entrypoint")]
     PackageEmpty { name: String, path: PathBuf },
     #[error("package file {path} resolves outside its package directory")]

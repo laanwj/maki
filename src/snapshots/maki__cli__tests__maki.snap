@@ -58,6 +58,9 @@ Options:
           [default: text]
           [possible values: text, stream-json]
 
+      --executor-socket <PATH>
+          Connect agent workspace tools to an executor at this Unix socket
+
       --no-commands
           Skip loading custom commands from .maki/commands, .claude/commands, etc
 

@@ -8,18 +8,21 @@ use jiff::ZonedDateTime;
 const ENVIRONMENT: &str =
     "Environment:\n- Working directory: {cwd}\n- Platform: {platform}\n- Date: {date}";
 
-/// `{environment}` goes first, so the placeholders it brings in are filled by
-/// the vars after it.
-pub fn env_vars() -> Vars {
-    let cwd = env::current_dir()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| ".".into());
+/// The override pins an executor workspace; without one, the process cwd
+/// remains live between runs.
+pub fn env_vars(cwd_override: Option<&str>) -> Vars {
+    let cwd = cwd_override.map(str::to_owned).unwrap_or_else(|| {
+        env::current_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| ".".into())
+    });
     let date = ZonedDateTime::now().strftime("%Y-%m-%d").to_string();
-    Vars::new()
-        .set("{environment}", ENVIRONMENT)
+    let vars = Vars::new()
         .set("{cwd}", cwd)
         .set("{platform}", env::consts::OS)
-        .set("{date}", date)
+        .set("{date}", date);
+    let environment = vars.apply(ENVIRONMENT).into_owned();
+    vars.set("{environment}", environment)
 }
 
 #[derive(Default, Clone)]
@@ -39,9 +42,21 @@ impl Vars {
         if self.0.is_empty() || !s.contains('{') {
             return Cow::Borrowed(s);
         }
-        let mut out = s.to_string();
-        for (k, v) in &self.0 {
-            out = out.replace(k, v);
+        let mut out = String::with_capacity(s.len());
+        let mut rest = s;
+        while !rest.is_empty() {
+            let next = self
+                .0
+                .iter()
+                .filter_map(|(key, value)| rest.find(key).map(|at| (at, key.len(), value)))
+                .min_by_key(|(at, _, _)| *at);
+            let Some((at, len, value)) = next else {
+                out.push_str(rest);
+                break;
+            };
+            out.push_str(&rest[..at]);
+            out.push_str(value);
+            rest = &rest[at + len..];
         }
         Cow::Owned(out)
     }
@@ -78,16 +93,47 @@ mod tests {
     }
 
     #[test]
+    fn env_override_pins_only_the_model_facing_cwd() {
+        let vars = env_vars(Some("/executor/workspace"));
+        assert_eq!(vars.apply("{cwd}"), "/executor/workspace");
+        assert!(
+            vars.apply("{environment}")
+                .contains("Working directory: /executor/workspace")
+        );
+    }
+
+    #[test]
     fn env_vars_includes_date() {
-        let vars = env_vars();
+        let vars = env_vars(None);
         let result = vars.apply("{date}");
         assert_ne!(result.as_ref(), "{date}");
     }
 
     #[test]
     fn environment_is_filled_in_whole() {
-        let environment = env_vars().apply("{environment}").into_owned();
+        let environment = env_vars(None).apply("{environment}").into_owned();
         assert!(environment.starts_with("Environment:"), "{environment}");
         assert!(!environment.contains('{'), "{environment}");
+    }
+
+    #[test_case("/tmp/{platform}" ; "workspace")]
+    #[test_case("{environment}" ; "placeholder_value")]
+    fn values_are_not_expanded_again(cwd: &str) {
+        let vars = env_vars(Some(cwd));
+        assert_eq!(vars.apply("{cwd}"), cwd);
+        assert!(vars.apply("{environment}").contains(cwd));
+    }
+
+    #[test]
+    fn replacement_is_one_pass_and_key_order_does_not_matter() {
+        let vars = Vars::new()
+            .set("{first}", "{second}")
+            .set("{second}", "expanded");
+        assert_eq!(vars.apply("{first} {second}"), "{second} expanded");
+
+        let reversed = Vars::new()
+            .set("{second}", "expanded")
+            .set("{first}", "{second}");
+        assert_eq!(reversed.apply("{first} {second}"), "{second} expanded");
     }
 }

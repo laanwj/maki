@@ -2,14 +2,13 @@ local SKILL_FILE = "SKILL.md"
 local NOT_FOUND = "skill not found: "
 local REFERENCE_FILE = "lua-api.md"
 local REFERENCE_UNAVAILABLE = "(unavailable; full reference inlined below)"
-local shorten_path = require("maki.shorten_path")
 local ToolView = require("maki.tool_view")
 local helpers = require("skill_helpers")
+local skill_view = require("skill_view")
 local parse_frontmatter = helpers.parse_frontmatter
 local skill_fields = helpers.skill_fields
 local build_skill_list = helpers.build_skill_list
 local format_output = helpers.format_output
-local parse_output = helpers.parse_output
 
 local PROJECT_SKILL_DIRS = {
   ".maki/skills",
@@ -132,32 +131,6 @@ local function discover_skills()
   return skills
 end
 
-local function view_opts(ctx)
-  local tol = ctx:tool_output_lines()
-  return { max_lines = (tol and tol.other) or 3, keep = "head" }
-end
-
--- Live call and restore both draw from the llm text, so the two views
--- cannot drift. Nil when the text is not a skill listing.
-local function skill_view(output, ctx)
-  local location, content = parse_output(output)
-  if not location then
-    return nil
-  end
-
-  local buf = maki.ui.buf()
-  local view = ToolView.new(buf, view_opts(ctx))
-  buf:on("click", function()
-    view:toggle()
-  end)
-  view:set_highlight(content, location:match("%.([^%.]+)$") or "md")
-  view:finish()
-
-  local header = maki.ui.buf()
-  header:line({ { shorten_path(location), "path" } })
-  return { body = buf, header = header }
-end
-
 local boot_skills = discover_skills()
 local description = "Load a skill that provides instructions and workflows for specific tasks."
   .. build_skill_list(boot_skills)
@@ -180,7 +153,7 @@ maki.api.register_tool({
   end,
 
   restore = function(_input, output, _is_error, ctx)
-    return skill_view(output, ctx) or ToolView.restore(output, view_opts(ctx))
+    return skill_view.build(output, ctx) or ToolView.restore(output, skill_view.view_opts(ctx))
   end,
 
   handler = function(input, ctx)
@@ -199,7 +172,7 @@ maki.api.register_tool({
     end
 
     local llm_output = format_output(skill.location, skill.content)
-    local result = skill_view(llm_output, ctx)
+    local result = skill_view.build(llm_output, ctx) or { llm_output = llm_output }
     result.llm_output = llm_output
     return result
   end,

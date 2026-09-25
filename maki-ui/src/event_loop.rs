@@ -51,10 +51,11 @@ use maki_providers::{Message, Model, ModelTier};
 use maki_storage::StateDir;
 use maki_storage::blocking;
 use maki_storage::id::{MakiId, MakiIdParseError, SessionRef};
+use maki_storage::log::LogSink;
 use maki_storage::model::{persist_model, push_recent, read_expanded_providers, read_recents};
 use maki_storage::sessions::normalize_title;
 use ratatui::layout::Rect;
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{Notify, oneshot};
 use tokio::task::coop::unconstrained;
@@ -159,6 +160,9 @@ pub struct EventLoopParams {
     /// registered its own.
     pub handed_over: Vec<SessionMailbox>,
     pub host_prompt: HostPrompt,
+    pub executor: Option<(std::path::PathBuf, mcp::push::ExecutorPush)>,
+    pub executor_cwd: Option<std::path::PathBuf>,
+    pub log_sink: Option<LogSink>,
 }
 
 /// A waiting session carries what it waits on, so the two cannot disagree,
@@ -522,12 +526,25 @@ struct SpawnCtx {
     model_policy: Arc<ModelPolicy>,
     trust: TrustState,
     host_prompt: Arc<HostPrompt>,
+    executor_cwd: Option<std::path::PathBuf>,
 }
 
 impl SpawnCtx {
-    fn spawn_runtime(&self, open: OpenSession, slot: Arc<ModelSlot>) -> SessionRuntime {
+    fn bind_session_workspace(&self, open: &mut OpenSession) {
+        if let Some(cwd) = &self.executor_cwd {
+            open.session.cwd = cwd.to_string_lossy().into_owned();
+        }
+    }
+
+    fn spawn_runtime(&self, mut open: OpenSession, slot: Arc<ModelSlot>) -> SessionRuntime {
+        self.bind_session_workspace(&mut open);
+        let resumed = !open.session.messages().is_empty();
+        let session_cwd = self.executor_cwd.as_ref().map_or_else(
+            || open.session.cwd.clone(),
+            |cwd| cwd.to_string_lossy().into_owned(),
+        );
+        let cwd_override = self.executor_cwd.as_ref().map(|_| session_cwd.clone());
         let session = &open.session;
-        let resumed = !session.messages().is_empty();
         let permissions = Arc::new(self.permissions.fork());
         let cell = Arc::new(ArcSwap::from(Arc::clone(&slot)));
         let handles = AgentHandles::spawn(
@@ -542,6 +559,7 @@ impl SpawnCtx {
                 // the frame it was sent under.
                 session: None,
             },
+            cwd_override,
             self.config.clone(),
             self.ui_config.tool_output_lines,
             &permissions,
@@ -574,6 +592,10 @@ impl SpawnCtx {
             self.lua_event_handle.clone(),
         );
         app.trust = self.trust.clone();
+        app.split_mode = self.executor_cwd.is_some();
+        if self.executor_cwd.is_some() {
+            app.status_bar.set_workspace(session_cwd);
+        }
         handles.apply_to_app(&mut app);
         if resumed {
             app.restore_resumed_session();
@@ -678,6 +700,9 @@ pub(crate) struct EventLoop<'t> {
     stored_writes: TaskTracker,
     /// Whether the cwd was gone last frame, so the flash shows once per loss.
     cwd_lost: bool,
+    executor_notifications: ExecutorNotificationWatch,
+    log_sink: Option<LogSink>,
+    malformed_executor_log_warned: bool,
     _model_fetch_task: AbortOnDropHandle<()>,
 }
 
@@ -816,6 +841,8 @@ enum Wake {
     Agent(usize, Box<maki_agent::Envelope>),
     Shell(usize, ShellEvent),
     Warn(String),
+    ExecutorFlash(String),
+    ExecutorLog(Value),
     Pack(Box<PackPreparation>),
     /// `None` when the read panicked, which dropped its reply.
     SessionOpened(Option<Box<OpenedSession>>),
@@ -860,6 +887,104 @@ async fn answered<T>(task: &mut Option<AbortOnDropHandle<T>>) -> Option<T> {
     let answer = handle.await.ok();
     *task = None;
     answer
+}
+
+#[derive(Default)]
+struct ExecutorNotificationWatch {
+    generation: Option<mcp::transport::NotificationGeneration>,
+    flashes: Option<mcp::transport::FlashSubscription>,
+    logs: Option<mcp::transport::LogSubscription>,
+}
+
+impl ExecutorNotificationWatch {
+    fn from_subscriptions(
+        subscriptions: Option<mcp::transport::NotificationSubscriptions>,
+    ) -> Self {
+        let Some(subscriptions) = subscriptions else {
+            return Self::default();
+        };
+        Self {
+            generation: Some(subscriptions.generation),
+            flashes: Some(subscriptions.flashes),
+            logs: subscriptions.logs,
+        }
+    }
+
+    fn drain(&mut self, sink: Option<&LogSink>, malformed_warned: &mut bool) {
+        let (Some(logs), Some(sink)) = (&mut self.logs, sink) else {
+            return;
+        };
+        while let Ok(record) = logs.try_recv() {
+            write_executor_log(sink, record, malformed_warned);
+        }
+    }
+
+    fn sync(
+        &mut self,
+        handle: Option<&McpHandle>,
+        sink: Option<&LogSink>,
+        malformed_warned: &mut bool,
+    ) {
+        let current =
+            handle.and_then(|handle| handle.notification_generation(mcp::EXECUTOR_SERVER_NAME));
+        let known = self.generation;
+        if current == known {
+            return;
+        }
+        self.drain(sink, malformed_warned);
+        if let Some(mut flashes) = self.flashes.take() {
+            flashes.drain();
+        }
+        self.logs = None;
+        self.generation = None;
+        let Some(subscriptions) = handle.and_then(|handle| {
+            handle.watch_notifications(mcp::EXECUTOR_SERVER_NAME, sink.is_some())
+        }) else {
+            return;
+        };
+        self.generation = Some(subscriptions.generation);
+        self.flashes = Some(subscriptions.flashes);
+        self.logs = subscriptions.logs;
+    }
+}
+
+async fn next_flash(flashes: &mut Option<mcp::transport::FlashSubscription>) -> String {
+    let Some(flashes) = flashes else {
+        return pending().await;
+    };
+    match flashes.recv().await {
+        Some(message) => message,
+        None => pending().await,
+    }
+}
+
+async fn next_executor_log(logs: &mut Option<mcp::transport::LogSubscription>) -> Value {
+    let Some(logs) = logs else {
+        return pending().await;
+    };
+    match logs.recv().await {
+        Some(record) => record,
+        None => pending().await,
+    }
+}
+
+pub fn write_executor_log(sink: &LogSink, record: Value, malformed_warned: &mut bool) {
+    let malformed = !record.is_object();
+    let record = match record {
+        Value::Object(mut fields) => {
+            fields.insert("origin".into(), "executor".into());
+            Value::Object(fields)
+        }
+        other => other,
+    };
+    if malformed && !*malformed_warned {
+        warn!("executor log record is not a JSON object; filing it untagged");
+        *malformed_warned = true;
+    }
+    let line = serde_json::to_string(&record).expect("a JSON value always serializes");
+    if let Err(error) = sink.write_line(&line) {
+        warn!(%error, "failed to write executor log record");
+    }
 }
 
 /// The first agent envelope or shell event from any session.
@@ -972,6 +1097,9 @@ impl<'t> EventLoop<'t> {
             trust,
             handed_over,
             host_prompt,
+            executor,
+            executor_cwd,
+            log_sink,
         } = params;
         // Apply the config theme before the warmup thread spawns, or warmup
         // could bake the syntax palette from the old theme. It is not
@@ -994,8 +1122,40 @@ impl<'t> EventLoop<'t> {
             crate::update::spawn_check();
         });
 
+        if executor_cwd.is_some() != executor.is_some() {
+            return Err(eyre!(
+                "split mode needs exactly one probed executor workspace"
+            ));
+        }
         let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
-        let (mcp_handle, mcp_config_errors) = mcp::start(&cwd, project_config).await;
+        let (mcp_handle, mcp_config_errors, executor_notifications) = match executor {
+            Some((socket, push)) => {
+                let (handle, errors) =
+                    mcp::start_brain(&cwd, project_config, Some(push), Some(socket))
+                        .await
+                        .map_err(|error| eyre!("invalid executor MCP configuration: {error}"))?;
+                let Some(handle) = handle else {
+                    return Err(eyre!("split mode is on but the executor is not configured"));
+                };
+                if let Err(reason) = mcp::executor_ready(&handle, mcp::EXECUTOR_READY_TIMEOUT).await
+                {
+                    handle.shutdown().await;
+                    return Err(eyre!("executor unavailable in split mode: {reason}"));
+                }
+                let notifications =
+                    handle.watch_notifications(mcp::EXECUTOR_SERVER_NAME, log_sink.is_some());
+                (Some(handle), errors, notifications)
+            }
+            None => {
+                let (handle, errors) = mcp::start(&cwd, project_config).await;
+                (handle, errors, None)
+            }
+        };
+        lua_event_handle.set_executor(
+            executor_cwd
+                .as_ref()
+                .and_then(|workspace| mcp_handle.clone().map(|handle| (handle, workspace.clone()))),
+        );
 
         let provider: Arc<dyn Provider> = if needs_login {
             Arc::from(maki_providers::provider::from_model_fallback(
@@ -1040,6 +1200,7 @@ impl<'t> EventLoop<'t> {
             model_policy,
             trust,
             host_prompt: Arc::new(host_prompt),
+            executor_cwd,
         };
 
         let mut runtimes: Vec<SessionRuntime> = sessions
@@ -1102,6 +1263,11 @@ impl<'t> EventLoop<'t> {
             waiting: SlotWaiters::default(),
             stored_writes: TaskTracker::new(),
             cwd_lost: false,
+            executor_notifications: ExecutorNotificationWatch::from_subscriptions(
+                executor_notifications,
+            ),
+            log_sink,
+            malformed_executor_log_warned: false,
             _model_fetch_task: bg.task,
         })
     }
@@ -1217,7 +1383,23 @@ impl<'t> EventLoop<'t> {
 
     /// Terminal input first, then plugin UI actions, then the rest, so a
     /// keypress is never queued behind a burst of agent events.
+    fn drain_executor_notifications(&mut self) {
+        self.executor_notifications.drain(
+            self.log_sink.as_ref(),
+            &mut self.malformed_executor_log_warned,
+        );
+    }
+
+    fn sync_executor_notifications(&mut self) {
+        self.executor_notifications.sync(
+            self.ctx.mcp_handle.as_ref(),
+            self.log_sink.as_ref(),
+            &mut self.malformed_executor_log_warned,
+        );
+    }
+
     async fn wake(&mut self) -> Wake {
+        self.sync_executor_notifications();
         tokio::select! {
             biased;
             event = self.input.next() => event.map_or(Wake::InputGone, Wake::Input),
@@ -1229,6 +1411,8 @@ impl<'t> EventLoop<'t> {
             answer = answered(&mut self.opening) => Wake::SessionOpened(answer),
             Some(landed) = self.slots.next_built() => Wake::SlotBuilt(landed),
             () = self.models_fetched.notified() => Wake::ModelsDiscovered,
+            message = next_flash(&mut self.executor_notifications.flashes) => Wake::ExecutorFlash(message),
+            record = next_executor_log(&mut self.executor_notifications.logs) => Wake::ExecutorLog(record),
             wake = session_wake(&mut self.sessions) => wake,
         }
     }
@@ -1241,7 +1425,14 @@ impl<'t> EventLoop<'t> {
             Wake::PluginWindow | Wake::Decor => {}
             Wake::Agent(i, envelope) => self.handle_agent(i, envelope),
             Wake::Shell(i, event) => self.sessions[i].app.handle_shell_event(event),
-            Wake::Warn(warning) => self.focused_app().flash(warning),
+            Wake::Warn(warning) | Wake::ExecutorFlash(warning) => {
+                self.focused_app().flash(warning);
+            }
+            Wake::ExecutorLog(record) => {
+                if let Some(sink) = &self.log_sink {
+                    write_executor_log(sink, record, &mut self.malformed_executor_log_warned);
+                }
+            }
             Wake::Pack(preparation) => self.finish_pack(*preparation),
             Wake::SessionOpened(answer) => self.finish_open(answer),
             Wake::ModelsDiscovered => self.rebuild_models(),
@@ -1737,8 +1928,12 @@ impl<'t> EventLoop<'t> {
         match req {
             SessionRequest::List => {
                 let storage = self.ctx.storage.clone();
+                let cwd = self
+                    .ctx
+                    .executor_cwd
+                    .clone()
+                    .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
                 spawn_blocking(move || {
-                    let cwd = std::env::current_dir().unwrap_or_default();
                     let reply = AppSession::list(&cwd.to_string_lossy(), &storage)
                         .map_err(|e| e.to_string())
                         .and_then(|list| serde_json::to_value(list).map_err(|e| e.to_string()));
@@ -2178,7 +2373,8 @@ impl<'t> EventLoop<'t> {
 
     fn finish_open(&mut self, answer: Option<Box<OpenedSession>>) {
         match answer.map(|answer| *answer) {
-            Some(OpenedSession(focus, Ok(open))) => {
+            Some(OpenedSession(focus, Ok(mut open))) => {
+                self.ctx.bind_session_workspace(&mut open);
                 let spec = open.session.model.clone();
                 return self.wait_for_slot(spec, Wanted::Open(focus, open));
             }
@@ -2838,9 +3034,12 @@ impl<'t> EventLoop<'t> {
         let save_sessions_ms = lap();
         crate::agent::join_all(agent_tasks, AGENT_SHUTDOWN_TIMEOUT).await;
         let join_agents_ms = lap();
+        self.drain_executor_notifications();
         if let Some(ref h) = self.ctx.mcp_handle {
             h.shutdown().await;
         }
+        self.drain_executor_notifications();
+        self.sync_executor_notifications();
         let mcp_shutdown_ms = lap();
         let unsaved = match Arc::try_unwrap(self.ctx.storage_writer) {
             Ok(writer) => writer.shutdown(AGENT_SHUTDOWN_TIMEOUT).await,
@@ -2905,6 +3104,7 @@ mod tests {
     use serde_json::json;
     use tempfile::TempDir;
     use test_case::test_case;
+    use tokio::io::AsyncBufReadExt;
     use tokio::sync::oneshot;
 
     const OBSERVATION: &str = "failed";
@@ -3237,7 +3437,326 @@ mod tests {
         assert_eq!(waiting["resumable"], true);
     }
 
-    const PACK_ANSWER: &str = "prepared";
+    enum RawExecutorNotification {
+        Log(Value),
+        Flash(String),
+    }
+
+    struct RawExecutorPeer {
+        outgoing: UnboundedSender<RawExecutorNotification>,
+        _task: AbortOnDropHandle<()>,
+    }
+
+    async fn accept_raw_executor(listener: &tokio::net::UnixListener) -> RawExecutorPeer {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut incoming = tokio::io::BufReader::new(read).lines();
+        let (outgoing, mut notifications) = unbounded_channel();
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    line = incoming.next_line() => {
+                        let Ok(Some(line)) = line else { break };
+                        let request: Value = serde_json::from_str(&line).unwrap();
+                        let response = match request["method"].as_str() {
+                            Some("initialize") => Some(json!({
+                                "jsonrpc": "2.0",
+                                "id": request["id"],
+                                "result": {
+                                    "protocolVersion": request["params"]["protocolVersion"],
+                                    "capabilities": {"resources": {}},
+                                    "serverInfo": {"name": "raw-executor", "version": "1"},
+                                },
+                            })),
+                            Some("notifications/initialized") => None,
+                            Some(_) => Some(json!({
+                                "jsonrpc": "2.0",
+                                "id": request["id"],
+                                "error": {"code": -32601, "message": "not expected by this test"},
+                            })),
+                            None => None,
+                        };
+                        if let Some(response) = response {
+                            let mut bytes = serde_json::to_vec(&response).unwrap();
+                            bytes.push(b'\x0a');
+                            tokio::io::AsyncWriteExt::write_all(&mut write, &bytes).await.unwrap();
+                        }
+                    }
+                    notification = notifications.recv() => {
+                        let Some(notification) = notification else { break };
+                        let (method, params) = match notification {
+                            RawExecutorNotification::Log(record) => {
+                                (mcp::LOG_NOTIFICATION_METHOD, json!({"record": record}))
+                            }
+                            RawExecutorNotification::Flash(text) => {
+                                ("notifications/message", json!({"level": "info", "data": {"flash": text}}))
+                            }
+                        };
+                        let mut bytes = serde_json::to_vec(&json!({
+                            "jsonrpc": "2.0",
+                            "method": method,
+                            "params": params,
+                        }))
+                        .unwrap();
+                        bytes.push(b'\x0a');
+                        tokio::io::AsyncWriteExt::write_all(&mut write, &bytes).await.unwrap();
+                    }
+                }
+            }
+        });
+        RawExecutorPeer {
+            outgoing,
+            _task: AbortOnDropHandle::new(task),
+        }
+    }
+
+    async fn wait_for_executor_connection(handle: &McpHandle, connected: bool) {
+        timeout(Duration::from_secs(5), async {
+            while handle
+                .notification_generation(mcp::EXECUTOR_SERVER_NAME)
+                .is_some()
+                != connected
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("executor connection did not reach the expected state");
+    }
+
+    #[tokio::test]
+    async fn executor_notification_watch_rebinds_and_drains_across_real_connections() {
+        const FIRST_LOG: &str = "before-disable";
+        const QUEUED_LOG: &str = "queued-at-disable";
+        const REPLACEMENT_LOG: &str = "queued-at-shutdown";
+        let _home = maki_providers::test_support::isolated_home();
+        let temp = tempfile::TempDir::new().unwrap();
+        let listener = tokio::net::UnixListener::bind(temp.path().join("executor.sock")).unwrap();
+        let raw = mcp::config::RawServerConfig {
+            enabled: true,
+            timeout: 5_000,
+            startup_timeout: Some(5_000),
+            always_load: true,
+            transport: mcp::config::RawTransport::Socket {
+                path: listener
+                    .local_addr()
+                    .unwrap()
+                    .as_pathname()
+                    .unwrap()
+                    .to_path_buf(),
+            },
+        };
+        let handle = mcp::start_with_config(mcp::config::McpConfig {
+            mcp: std::collections::HashMap::from_iter([(mcp::EXECUTOR_SERVER_NAME.into(), raw)]),
+            ..Default::default()
+        })
+        .unwrap();
+        let first_peer = accept_raw_executor(&listener).await;
+        handle.ready().await;
+        wait_for_executor_connection(&handle, true).await;
+
+        let sink = LogSink::new(Arc::new(std::sync::Mutex::new(
+            maki_storage::log::RotatingFileWriter::new(1024 * 1024, 3).unwrap(),
+        )));
+        let mut watch = ExecutorNotificationWatch::default();
+        let mut malformed = false;
+        watch.sync(Some(&handle), Some(&sink), &mut malformed);
+        let old_generation = handle
+            .notification_generation(mcp::EXECUTOR_SERVER_NAME)
+            .unwrap();
+        first_peer
+            .outgoing
+            .send(RawExecutorNotification::Log(json!({
+                "fields": {"message": FIRST_LOG},
+            })))
+            .unwrap();
+        let delivered = timeout(Duration::from_secs(5), next_executor_log(&mut watch.logs))
+            .await
+            .unwrap();
+        write_executor_log(&sink, delivered, &mut malformed);
+        watch.drain(Some(&sink), &mut malformed);
+        first_peer
+            .outgoing
+            .send(RawExecutorNotification::Log(json!({
+                "fields": {"message": QUEUED_LOG},
+            })))
+            .unwrap();
+        first_peer
+            .outgoing
+            .send(RawExecutorNotification::Flash("stale-old-flash".into()))
+            .unwrap();
+        handle
+            .list_resources(mcp::EXECUTOR_SERVER_NAME)
+            .await
+            .unwrap();
+        handle.send(McpCommand::Toggle {
+            server: mcp::EXECUTOR_SERVER_NAME.into(),
+            enabled: false,
+        });
+        wait_for_executor_connection(&handle, false).await;
+        watch.sync(Some(&handle), Some(&sink), &mut malformed);
+        assert!(watch.generation.is_none());
+        watch.sync(Some(&handle), Some(&sink), &mut malformed);
+
+        handle.send(McpCommand::Toggle {
+            server: mcp::EXECUTOR_SERVER_NAME.into(),
+            enabled: true,
+        });
+        let second_peer = accept_raw_executor(&listener).await;
+        wait_for_executor_connection(&handle, true).await;
+        let new_generation = handle
+            .notification_generation(mcp::EXECUTOR_SERVER_NAME)
+            .unwrap();
+        assert_ne!(old_generation, new_generation);
+        watch.sync(Some(&handle), Some(&sink), &mut malformed);
+        second_peer
+            .outgoing
+            .send(RawExecutorNotification::Flash("fresh-new-flash".into()))
+            .unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(5), next_flash(&mut watch.flashes))
+                .await
+                .unwrap(),
+            "fresh-new-flash"
+        );
+        second_peer
+            .outgoing
+            .send(RawExecutorNotification::Log(json!({
+                "fields": {"message": REPLACEMENT_LOG},
+            })))
+            .unwrap();
+        handle
+            .list_resources(mcp::EXECUTOR_SERVER_NAME)
+            .await
+            .unwrap();
+        handle.shutdown().await;
+        watch.drain(Some(&sink), &mut malformed);
+        watch.sync(Some(&handle), Some(&sink), &mut malformed);
+
+        let records: Vec<Value> =
+            std::fs::read_to_string(maki_storage::paths::logs_dir().unwrap().join("maki.log"))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+        let messages: Vec<&str> = records
+            .iter()
+            .map(|record| record["fields"]["message"].as_str().unwrap())
+            .collect();
+        assert_eq!(messages, [FIRST_LOG, QUEUED_LOG, REPLACEMENT_LOG]);
+        assert!(records.iter().all(|record| record["origin"] == "executor"));
+        assert!(!malformed);
+    }
+
+    fn split_spawn_ctx(storage: StateDir, executor_cwd: &std::path::Path) -> SpawnCtx {
+        let stub = maki_agent::tools::test_support::stub_ctx(&maki_agent::AgentMode::Build);
+        let writer = StorageWriter::new(storage.clone(), unbounded_channel().0);
+        SpawnCtx {
+            storage,
+            config: AgentConfig::default(),
+            ui_config: UiConfig::default(),
+            input_history_size: 100,
+            permissions: stub.permissions,
+            timeouts: Timeouts::default(),
+            custom_commands: Arc::from([]),
+            lua_command_reader: LuaCommandReader::empty(),
+            keymap_reader: KeymapReader::empty(),
+            hint_reader: HintReader::empty(),
+            input_rules_reader: InputRulesReader::empty(),
+            lua_event_handle: EventHandle::disconnected_for_test(),
+            mcp_handle: None,
+            mcp_config_errors: McpConfigErrors::new(std::path::PathBuf::new()),
+            available_models: Arc::new(ArcSwapOption::empty()),
+            picker_memory: Arc::default(),
+            storage_writer: Arc::new(writer),
+            model_policy: Arc::default(),
+            trust: TrustState::Inert,
+            host_prompt: Arc::default(),
+            executor_cwd: Some(executor_cwd.to_path_buf()),
+        }
+    }
+
+    #[tokio::test]
+    async fn split_runtime_keeps_executor_workspace_over_session_and_tab_metadata() {
+        const STORED_CWD: &str = "/stored/session";
+        const CUSTOM_TITLE: &str = "a title, not a workspace";
+        let temp = tempfile::TempDir::new().unwrap();
+        let storage = StateDir::from_path(temp.path().join("state"));
+        let executor = temp.path().join("executor");
+        std::fs::create_dir(&executor).unwrap();
+        let executor = executor.canonicalize().unwrap();
+        let expected = executor.to_string_lossy();
+        let ctx = split_spawn_ctx(storage.clone(), &executor);
+        let stub = maki_agent::tools::test_support::stub_ctx(&maki_agent::AgentMode::Build);
+        let slot = Arc::new(ModelSlot {
+            model: (*stub.model).clone(),
+            provider: stub.provider.clone(),
+        });
+
+        let mut stored = maki_agent::session::StoredSession::new(&slot.model.spec(), STORED_CWD);
+        stored.set_title(CUSTOM_TITLE.into());
+        stored.push_message(Message::user("imported history".into()));
+        let id = stored.id;
+        let open = OpenSession::claimed(stored, &storage);
+        let mut runtime = ctx.spawn_runtime(open, Arc::clone(&slot));
+        assert_eq!(runtime.app.state.session.id, id);
+        assert_eq!(runtime.app.state.session.cwd, expected);
+        assert_eq!(runtime.app.state.session.title, CUSTOM_TITLE);
+        let seed = runtime.handles.mailbox().seed().unwrap();
+        assert_eq!(seed.cwd_override.as_deref(), Some(expected.as_ref()));
+        assert_eq!(
+            seed.tool_context(maki_agent::CancelToken::none())
+                .cwd_override
+                .as_deref(),
+            Some(expected.as_ref())
+        );
+        runtime.app.checkpoint_now();
+
+        let mut blank = runtime.app.blank_session();
+        blank.session.cwd = STORED_CWD.into();
+        let blank = ctx.spawn_runtime(blank, Arc::clone(&slot));
+        assert_eq!(blank.app.state.session.cwd, expected);
+        assert_ne!(blank.app.state.session.id, id);
+
+        let mut fork_input =
+            maki_agent::session::StoredSession::new(&slot.model.spec(), expected.as_ref());
+        fork_input.push_message(Message::user("forked history".into()));
+        fork_input.cwd = STORED_CWD.into();
+        let fork = ctx.spawn_runtime(
+            OpenSession::claimed(fork_input, &storage),
+            Arc::clone(&slot),
+        );
+        assert_eq!(fork.app.state.session.cwd, expected);
+
+        let SessionRuntime { app, handles, .. } = runtime;
+        drop(handles);
+        let reloaded = OpenSession {
+            session: Arc::unwrap_or_clone(app.state.session),
+            claim: app.state.claim,
+        };
+        let reloaded = ctx.spawn_runtime(reloaded, slot);
+        assert_eq!(reloaded.app.state.session.id, id);
+        assert_eq!(reloaded.app.state.session.cwd, expected);
+        assert_eq!(reloaded.app.state.session.title, CUSTOM_TITLE);
+
+        drop(reloaded);
+        drop(blank);
+        drop(fork);
+        drop(ctx);
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(persisted) = maki_agent::session::StoredSession::read_only(id, &storage)
+                    && persisted.cwd == expected
+                    && persisted.title == CUSTOM_TITLE
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the split session persisted under the executor workspace");
+    }
 
     #[tokio::test]
     async fn a_panicked_pack_task_still_answers_and_frees_the_slot() {
@@ -3247,6 +3766,8 @@ mod tests {
         assert_eq!(answer, PackPreparation::failed(PACK_PANIC_ERR.to_owned()));
         assert!(pack.is_none());
     }
+
+    const PACK_ANSWER: &str = "prepared";
 
     #[tokio::test]
     async fn a_dropped_pack_wait_keeps_the_task() {
@@ -3447,5 +3968,87 @@ mod tests {
                 .await
                 .is_ok_and(|next| next.is_none())
         );
+    }
+
+    #[test]
+    fn executor_records_are_tagged_once_and_malformed_values_stay_parseable() {
+        use std::sync::Mutex;
+
+        use maki_providers::test_support::isolated_home;
+        use maki_storage::log::RotatingFileWriter;
+
+        #[derive(Clone, Default)]
+        struct WarningCapture(Arc<Mutex<Vec<u8>>>);
+        struct CaptureGuard(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for CaptureGuard {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for WarningCapture {
+            type Writer = CaptureGuard;
+            fn make_writer(&'a self) -> Self::Writer {
+                CaptureGuard(Arc::clone(&self.0))
+            }
+        }
+
+        let _home = isolated_home();
+        let capture = WarningCapture::default();
+        let _default = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .json()
+                .with_writer(capture.clone())
+                .finish(),
+        );
+        let sink = LogSink::new(Arc::new(Mutex::new(
+            RotatingFileWriter::new(1024 * 1024, 3).unwrap(),
+        )));
+        let brain = json!({"level": "INFO", "fields": {"message": "brain"}});
+        sink.write_line(&brain.to_string()).unwrap();
+        let mut malformed_warned = false;
+        write_executor_log(
+            &sink,
+            json!({
+                "origin": "source-spoof",
+                "fields": {"message": "structured", "answer": 42, "ok": true}
+            }),
+            &mut malformed_warned,
+        );
+        assert!(!malformed_warned);
+        write_executor_log(&sink, json!("not an object"), &mut malformed_warned);
+        assert!(malformed_warned);
+        write_executor_log(&sink, json!(["still not an object"]), &mut malformed_warned);
+        assert!(malformed_warned);
+
+        let path = maki_storage::paths::logs_dir().unwrap().join("maki.log");
+        let records: Vec<Value> = std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(records.len(), 4);
+        assert_eq!(records[0], brain);
+        assert!(records[0].get("origin").is_none());
+        assert_eq!(records[1]["origin"], "executor");
+        assert_eq!(records[1]["fields"]["answer"], 42);
+        assert_eq!(records[1]["fields"]["ok"], true);
+        assert_eq!(records[2], json!("not an object"));
+        assert_eq!(records[3], json!(["still not an object"]));
+        assert!(records[2].get("origin").is_none());
+
+        let warnings = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        let warning_count = warnings
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|record| {
+                record["fields"]["message"]
+                    == "executor log record is not a JSON object; filing it untagged"
+            })
+            .count();
+        assert_eq!(warning_count, 1, "{warnings}");
     }
 }

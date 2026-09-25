@@ -716,6 +716,55 @@ pub(crate) fn denied_error(perm: Permission) -> LuaError {
     LuaError::runtime(msg)
 }
 
+/// `---@permissions` grants only the named capabilities to pushed one-file plugins.
+pub(crate) fn permissions_from_annotations(
+    plugin: &str,
+    annotations: &maki_config::PluginAnnotations,
+) -> Result<PluginPermissions, PluginError> {
+    let mut permissions = PluginPermissions::denied();
+    for name in &annotations.permissions {
+        let Some(permission) = maki_config::Permission::from_key(name) else {
+            return Err(PluginError::InvalidAnnotations {
+                plugin: plugin.into(),
+                message: format!("unknown permission {name:?}"),
+            });
+        };
+        permissions.set(permission, true);
+    }
+    Ok(permissions)
+}
+
+pub(crate) fn check_plugin_role(
+    plugin: &str,
+    plugin_dir: Option<&Path>,
+    host: crate::role::HostRole,
+    bundled: bool,
+) -> Result<(), PluginError> {
+    if host == crate::role::HostRole::SingleProcess || bundled {
+        return Ok(());
+    }
+    let declared = match load_plugin_manifest(plugin_dir) {
+        Some(manifest) => crate::role::manifest_role(plugin, &manifest)?,
+        None => None,
+    };
+    let wanted = match host {
+        crate::role::HostRole::Brain => crate::role::PluginRole::Brain,
+        crate::role::HostRole::Executor => crate::role::PluginRole::Executor,
+        crate::role::HostRole::SingleProcess => unreachable!(),
+    };
+    match declared {
+        Some(role) if role == wanted => Ok(()),
+        Some(role) => Err(PluginError::RoleMismatch {
+            host: host.as_str().into(),
+            plugin: plugin.into(),
+            declared: role.as_str().into(),
+        }),
+        None => Err(PluginError::RoleRequired {
+            plugin: plugin.into(),
+        }),
+    }
+}
+
 pub(crate) fn load_plugin_permissions(plugin_dir: Option<&Path>) -> PluginPermissions {
     load_plugin_manifest(plugin_dir)
         .as_ref()

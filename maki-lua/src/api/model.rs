@@ -28,6 +28,9 @@ async fn roundtrip(
     tx: Option<UnboundedSender<UiAction>>,
     req: ModelRequest,
 ) -> LuaResult<Pair<Value>> {
+    if let Some(error) = crate::role::current(&lua).executor_gate("maki.model") {
+        return Err(error);
+    }
     ui_json_roundtrip(&lua, tx.as_ref(), |reply_tx| UiAction::Model {
         req,
         reply_tx,

@@ -10,9 +10,10 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use include_dir::{Dir, File, include_dir};
+use maki_agent::mcp::push::{ExecutorPush, ModuleSources, PluginPush};
 use maki_agent::permissions::{PluginRuleStore, carries_builtin_defaults};
 use maki_agent::tools::ToolRegistry;
-use maki_agent::{Cutter, SessionEndReason};
+use maki_agent::{CancelToken, Cutter, SessionEndReason};
 use maki_config::{GatedFile, PluginsConfig, ProjectConfig, RawConfig};
 use maki_providers::plugin::{DeclAuthority, keep_granted};
 use tokio::runtime::{Builder, EnterGuard, Handle, Runtime, RuntimeFlavor};
@@ -23,6 +24,7 @@ use tokio::time::timeout_at;
 
 use crate::agent_autocmd::HostEvent;
 use crate::api::keymap::{KeybindTicket, KeymapReader};
+use crate::api::mcp::ExecutorRoute;
 use crate::api::options::{PluginOptionSpecs, PluginOpts};
 use crate::api::slot::{LayeredTools, PLAN_FORM_ACTIONS_SLOT, PLAN_FORM_SLOT};
 use crate::api::ui::marks::InputRulesReader;
@@ -33,7 +35,7 @@ use crate::background::BackgroundTasks;
 use crate::error::PluginError;
 use crate::pack::{DiscoveredPackage, Interaction};
 use crate::plugin_permissions::{
-    MANIFEST_FILE, PluginPermissions, Requested, check_plugin_compatibility,
+    MANIFEST_FILE, PluginPermissions, Requested, check_plugin_compatibility, check_plugin_role,
     load_plugin_granted_providers, load_plugin_permissions,
 };
 use crate::runtime::{
@@ -64,6 +66,8 @@ fn enter_test_runtime() -> Option<EnterGuard<'static>> {
 
 const PACK_STATE_UNAVAILABLE: &str = "could not read package state: plugin host stopped";
 const USER_PLUGIN: &str = "user";
+const BRAIN_BUNDLED_OWNER_ERR: &str =
+    "a non-bundled brain plugin cannot replace a bundled plugin owner";
 pub const SKIPPED_PLUGIN_WARNING: &str = "skipping plugin lua";
 /// Tests assert on this exact text, so a wording tweak here updates them too.
 pub const PERMISSION_NAME_WARNING: &str = "inherits maki's permission rules for the builtin \
@@ -321,6 +325,7 @@ pub struct PluginHost {
     inner: LuaThread,
     plugin_rules: Arc<PluginRuleStore>,
     registry: Arc<ToolRegistry>,
+    role: crate::role::HostRole,
 }
 
 impl Drop for PluginHost {
@@ -343,6 +348,20 @@ impl Drop for PluginHost {
     }
 }
 
+pub fn check_plugin_sources(push: &ExecutorPush) -> Result<(), String> {
+    let mut failures = Vec::new();
+    for plugin in &push.plugins {
+        if let Err(error) = mlua::chunk::Compiler::new().compile(&plugin.source) {
+            failures.push(format!("{}: {error}", plugin.name));
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("\n"))
+    }
+}
+
 impl PluginHost {
     /// A TUI host with JIT on, so tests get the whole `maki.ui` surface.
     pub fn new(registry: Arc<ToolRegistry>) -> Result<Self, PluginError> {
@@ -360,6 +379,29 @@ impl PluginHost {
         interaction: Interaction,
         jit: bool,
     ) -> Result<Self, PluginError> {
+        Self::with_role(
+            registry,
+            crate::role::HostRole::SingleProcess,
+            interaction,
+            jit,
+        )
+    }
+
+    pub fn executor(registry: Arc<ToolRegistry>) -> Result<Self, PluginError> {
+        Self::with_role(
+            registry,
+            crate::role::HostRole::Executor,
+            Interaction::None,
+            true,
+        )
+    }
+
+    pub fn with_role(
+        registry: Arc<ToolRegistry>,
+        role: crate::role::HostRole,
+        interaction: Interaction,
+        jit: bool,
+    ) -> Result<Self, PluginError> {
         let _runtime = enter_test_runtime();
         let plugin_rules = Arc::new(PluginRuleStore::default());
         let lua = runtime::spawn(
@@ -367,11 +409,13 @@ impl PluginHost {
             interaction,
             jit,
             Arc::clone(&plugin_rules),
+            role,
         )?;
         Ok(Self {
             inner: lua,
             plugin_rules,
             registry,
+            role,
         })
     }
 
@@ -434,6 +478,12 @@ impl PluginHost {
 
         let mut merged: Option<RawConfig> = None;
 
+        if let Some(global_dir) = global_dir.as_deref() {
+            for role in Self::role_dirs(self.role) {
+                self.load_autoload_dir(global_dir, *role)?;
+            }
+        }
+
         if let Some(global_dir) = global_dir {
             self.run_init_file(
                 &global_dir.join("init.lua"),
@@ -447,6 +497,17 @@ impl PluginHost {
         }
 
         Ok(merged)
+    }
+
+    fn role_dirs(role: crate::role::HostRole) -> &'static [crate::role::PluginRole] {
+        match role {
+            crate::role::HostRole::Brain => &[crate::role::PluginRole::Brain],
+            crate::role::HostRole::Executor => &[crate::role::PluginRole::Executor],
+            crate::role::HostRole::SingleProcess => &[
+                crate::role::PluginRole::Brain,
+                crate::role::PluginRole::Executor,
+            ],
+        }
     }
 
     fn run_init_file(
@@ -543,35 +604,113 @@ impl PluginHost {
             let Some(builtin) = config.names.iter().find(|n| n.as_str() == bundled.name) else {
                 continue;
             };
-            let dir = &bundled.dir;
-            let init = dir
-                .get_file("init.lua")
-                .and_then(|f| f.contents_utf8())
-                .ok_or_else(|| PluginError::Lua {
-                    plugin: builtin.clone(),
-                    source: mlua::Error::runtime("bundled plugin missing init.lua"),
-                })?;
-            let permissions = bundled_permissions(bundled)?;
-            let name: Arc<str> = Arc::from(builtin.as_str());
-            let opts = config
-                .opts
-                .get(builtin.as_str())
-                .cloned()
-                .map(Arc::new)
-                .unwrap_or_default();
-            self.send_load(
-                Arc::clone(&name),
-                vec![LoadChunk::bundled(name.as_ref(), init)],
-                LoadContext {
-                    opts,
-                    // The one load that ships inside the binary, and so the
-                    // one that may declare a provider under a built-in slug.
-                    authority: DeclAuthority::Bundled,
-                    ..LoadContext::plain(None, permissions)
-                },
-            )?;
+            let other_role = match self.role {
+                crate::role::HostRole::Brain => !maki_config::is_brain_role_builtin(bundled.name),
+                crate::role::HostRole::Executor => maki_config::is_brain_role_builtin(bundled.name),
+                crate::role::HostRole::SingleProcess => false,
+            };
+            if other_role {
+                // The brain still loads an executor builtin's view.lua, so a
+                // split session's executor tools paint with their own
+                // display instead of the generic MCP row.
+                if self.role == crate::role::HostRole::Brain
+                    && let Some(view) = bundled
+                        .dir
+                        .get_file("view.lua")
+                        .and_then(|f| f.contents_utf8())
+                {
+                    let name: Arc<str> = Arc::from(builtin.as_str());
+                    self.send_load(
+                        Arc::clone(&name),
+                        vec![LoadChunk::bundled(name.as_ref(), view)],
+                        LoadContext {
+                            opts: Arc::default(),
+                            // Bundled display code, so it may sit under the
+                            // builtin's owner name brain-side.
+                            authority: DeclAuthority::Bundled,
+                            ..LoadContext::plain(None, bundled_permissions(bundled)?)
+                        },
+                    )?;
+                }
+                continue;
+            }
+            self.load_bundled(bundled, config, builtin)?;
         }
         Ok(())
+    }
+
+    /// Split plan drafts use the same tools as local planning, but only through
+    /// the dispatcher's plan-scoped route to the brain's own plan path.
+    pub fn load_brain_plan_tools(&self, config: &PluginsConfig) -> Result<(), PluginError> {
+        const PLAN_TOOL_PLUGINS: &[&str] = &["edit", "write"];
+        if self.role != crate::role::HostRole::Brain {
+            return Ok(());
+        }
+        for bundled in BUNDLED_PLUGINS
+            .iter()
+            .filter(|plugin| PLAN_TOOL_PLUGINS.contains(&plugin.name))
+            .filter(|plugin| config.names.iter().any(|name| name == plugin.name))
+        {
+            // One owner load replaces the owner wholesale, and load_builtins
+            // already registered this plugin's views under the same owner.
+            // Re-register them from this load too, or the plan-tools pass
+            // would retire them right after the brain gained them.
+            let view = bundled
+                .dir
+                .get_file("view.lua")
+                .and_then(|file| file.contents_utf8());
+            self.load_bundled_with(bundled, config, bundled.name, view)?;
+        }
+        Ok(())
+    }
+
+    fn load_bundled(
+        &self,
+        bundled: &BundledPlugin,
+        config: &PluginsConfig,
+        name: &str,
+    ) -> Result<(), PluginError> {
+        self.load_bundled_with(bundled, config, name, None)
+    }
+
+    fn load_bundled_with(
+        &self,
+        bundled: &BundledPlugin,
+        config: &PluginsConfig,
+        name: &str,
+        view: Option<&str>,
+    ) -> Result<(), PluginError> {
+        let init = bundled
+            .dir
+            .get_file("init.lua")
+            .and_then(|file| file.contents_utf8())
+            .ok_or_else(|| PluginError::Lua {
+                plugin: name.to_owned(),
+                source: mlua::Error::runtime("bundled plugin missing init.lua"),
+            })?;
+        let permissions = bundled_permissions(bundled)?;
+        let name: Arc<str> = Arc::from(name);
+        let opts = config
+            .opts
+            .get(name.as_ref())
+            .cloned()
+            .map(Arc::new)
+            .unwrap_or_default();
+        let mut chunks = vec![LoadChunk::bundled(name.as_ref(), init)];
+        if let Some(view) = view {
+            chunks.push(LoadChunk::bundled(name.as_ref(), view));
+        }
+        self.send_load(
+            Arc::clone(&name),
+            chunks,
+            LoadContext {
+                opts,
+                // The one load that ships inside the binary, and so the
+                // one that may declare a provider under a built-in slug.
+                authority: DeclAuthority::Bundled,
+                ..LoadContext::plain(None, permissions)
+            },
+        )
     }
 
     fn send_load(
@@ -580,6 +719,15 @@ impl PluginHost {
         chunks: Vec<LoadChunk>,
         context: LoadContext,
     ) -> Result<(), PluginError> {
+        if self.role == crate::role::HostRole::Brain
+            && context.authority != DeclAuthority::Bundled
+            && is_bundled(&name)
+        {
+            return Err(PluginError::Lua {
+                plugin: name.to_string(),
+                source: mlua::Error::runtime(BRAIN_BUNDLED_OWNER_ERR),
+            });
+        }
         self.ask(|reply| Request::LoadSource {
             name,
             chunks,
@@ -592,6 +740,29 @@ impl PluginHost {
     /// keyed by plugin name. Used by docgen.
     pub fn plugin_options(&self) -> Result<PluginOptionSpecs, PluginError> {
         self.ask(|reply| Request::CollectPluginOptions { reply })
+    }
+
+    pub fn registered_resources(&self) -> Result<Vec<String>, PluginError> {
+        self.ask(|reply| Request::ListResources { reply })
+    }
+
+    pub async fn read_registered_resource(
+        &self,
+        uri: &str,
+        cancel: CancelToken,
+    ) -> Result<Option<String>, String> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.inner
+            .tx
+            .send(Request::ReadResource {
+                uri: uri.to_owned(),
+                cancel,
+                reply: reply_tx,
+            })
+            .map_err(|_| PluginError::HostDead.to_string())?;
+        reply_rx
+            .await
+            .map_err(|_| PluginError::HostDead.to_string())?
     }
 
     /// Runs a source as the global `init.lua`.
@@ -635,6 +806,14 @@ impl PluginHost {
     pub fn unload(&self, plugin: &str) -> Result<(), PluginError> {
         self.ask(|reply| Request::ClearPlugin {
             plugin: Arc::from(plugin),
+            reply,
+        })
+    }
+
+    #[cfg(test)]
+    fn view_key_ids(&self, tool: &str) -> Result<Vec<i32>, PluginError> {
+        self.ask(|reply| Request::ViewKeys {
+            tool: Arc::from(tool),
             reply,
         })
     }
@@ -706,6 +885,7 @@ impl PluginHost {
         })?;
         let plugin_dir = path.parent().map(Path::to_path_buf);
         check_plugin_compatibility(USER_PLUGIN, plugin_dir.as_deref())?;
+        check_plugin_role(USER_PLUGIN, plugin_dir.as_deref(), self.role, false)?;
         let permissions = load_plugin_permissions(plugin_dir.as_deref());
         let granted_providers = load_plugin_granted_providers(plugin_dir.as_deref());
         // Test-only path today. Once user plugin dirs exist: derive a real
@@ -719,6 +899,75 @@ impl PluginHost {
             vec![LoadChunk::new(path.display().to_string(), source)],
             context,
         )
+    }
+
+    pub fn load_pushed_plugin(
+        &self,
+        plugin: &PluginPush,
+        options: serde_json::Map<String, serde_json::Value>,
+        modules: &ModuleSources,
+    ) -> Result<(), PluginError> {
+        let annotations = maki_config::parse_plugin_annotations(&plugin.source);
+        let permissions =
+            crate::plugin_permissions::permissions_from_annotations(&plugin.name, &annotations)?;
+        self.send_load(
+            Arc::from(plugin.name.as_str()),
+            vec![LoadChunk::new(plugin.name.clone(), plugin.source.clone())],
+            LoadContext {
+                opts: Arc::new(options),
+                pushed_modules: Some(Arc::new(modules.clone())),
+                ..LoadContext::plain(None, permissions)
+            },
+        )
+    }
+
+    fn load_autoload_dir(
+        &self,
+        config_dir: &Path,
+        role: crate::role::PluginRole,
+    ) -> Result<(), PluginError> {
+        let dir = config_dir.join("autoload").join(role.as_str());
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                return Err(PluginError::Io {
+                    path: dir,
+                    source: error,
+                });
+            }
+        };
+        let mut files: Vec<PathBuf> = entries
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|source| PluginError::Io {
+                path: config_dir.to_path_buf(),
+                source,
+            })?
+            .into_iter()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().and_then(|extension| extension.to_str()) == Some("lua"))
+            .collect();
+        files.sort();
+        for path in files {
+            let source = fs::read_to_string(&path).map_err(|source| PluginError::Io {
+                path: path.clone(),
+                source,
+            })?;
+            let name = path
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            let annotations = maki_config::parse_plugin_annotations(&source);
+            let permissions =
+                crate::plugin_permissions::permissions_from_annotations(&name, &annotations)?;
+            self.send_load(
+                Arc::from(name.as_str()),
+                vec![LoadChunk::new(path.display().to_string(), source)],
+                LoadContext::plain(Some(config_dir.to_path_buf()), permissions),
+            )?;
+        }
+        Ok(())
     }
 
     /// Packages declared by `maki.pack.add` in `init.lua`.
@@ -737,11 +986,20 @@ impl PluginHost {
         granted_providers: Arc<[String]>,
         opts: PluginOpts,
     ) -> Result<(), PluginError> {
-        check_plugin_compatibility(&package.name, Some(&package.dir))?;
+        let root = package
+            .dir
+            .canonicalize()
+            .map_err(|source| PluginError::Io {
+                path: package.dir.clone(),
+                source,
+            })?;
+        check_plugin_compatibility(&package.name, Some(&root))?;
+        check_plugin_role(&package.name, Some(&root), self.role, false)?;
         self.ask(|reply| Request::RunPackLoader {
             declared,
             context: LoadContext {
-                plugin_dir: Some(package.dir.clone()),
+                plugin_dir: Some(root),
+                pushed_modules: None,
                 permissions,
                 granted_providers,
                 opts,
@@ -798,6 +1056,7 @@ impl PluginHost {
         // Gated next to the bundled-name refusal and before any chunk is read,
         // so a package that outran this Maki registers nothing at all.
         check_plugin_compatibility(name, Some(&root))?;
+        check_plugin_role(name, Some(&root), self.role, false)?;
         let files = package_entrypoints(&root)?;
         if files.is_empty() {
             return Err(PluginError::PackageEmpty {
@@ -819,6 +1078,7 @@ impl PluginHost {
             chunks,
             LoadContext {
                 plugin_dir: Some(root),
+                pushed_modules: None,
                 permissions,
                 granted_providers,
                 opts,
@@ -1023,6 +1283,7 @@ impl PluginHost {
             moves: self.inner.moves.clone(),
             layered: Arc::clone(&self.inner.layered),
             background: self.inner.background.clone(),
+            executor_route: self.inner.executor_route.clone(),
         }
     }
 
@@ -1066,6 +1327,7 @@ pub struct EventHandle {
     /// asking a chain can change the answer at all.
     layered: Arc<LayeredTools>,
     background: BackgroundTasks,
+    executor_route: ExecutorRoute,
 }
 
 impl EventHandle {
@@ -1076,7 +1338,12 @@ impl EventHandle {
             moves: unbounded_channel().0,
             layered: Arc::default(),
             background: BackgroundTasks::default(),
+            executor_route: ExecutorRoute::default(),
         }
+    }
+
+    pub fn set_executor(&self, target: Option<(maki_agent::McpHandle, PathBuf)>) {
+        self.executor_route.replace(target);
     }
 
     /// Esc in a plugin task's tab. Ends the session as stopped by the user,
@@ -1171,6 +1438,7 @@ impl EventHandle {
             moves: unbounded_channel().0,
             layered: Arc::default(),
             background: BackgroundTasks::default(),
+            executor_route: ExecutorRoute::default(),
         }
     }
 
@@ -1437,6 +1705,62 @@ mod tests {
         assert!(reg.has("glob"));
     }
 
+    #[test]
+    fn split_hosts_load_only_their_own_roles_builtins() {
+        let all = PluginsConfig::from_plugins(HashMap::new());
+
+        let brain_reg = Arc::new(ToolRegistry::new());
+        let mut brain = PluginHost::with_role(
+            Arc::clone(&brain_reg),
+            crate::role::HostRole::Brain,
+            Interaction::Tty,
+            true,
+        )
+        .unwrap();
+        with_builtin_load(|| brain.load_builtins(&all)).unwrap();
+        assert!(brain_reg.has("task"));
+        assert!(!brain_reg.has("read"));
+        assert!(!brain_reg.has("webfetch"));
+        assert!(
+            brain_reg.tool_view("write").is_some(),
+            "the brain loads the executor builtins' views"
+        );
+        for tool in [
+            "read",
+            "edit",
+            "multiedit",
+            "glob",
+            "grep",
+            "list",
+            "index",
+            "view_image",
+            "webfetch",
+        ] {
+            assert!(
+                brain_reg.tool_view(tool).is_some(),
+                "brain must carry the {tool} view"
+            );
+        }
+
+        let executor_reg = Arc::new(ToolRegistry::new());
+        let mut executor = PluginHost::executor(Arc::clone(&executor_reg)).unwrap();
+        with_builtin_load(|| executor.load_builtins(&all)).unwrap();
+        assert!(executor_reg.has("read"));
+        assert!(!executor_reg.has("plan_write"));
+        assert!(
+            executor_reg.tool_view("write").is_none(),
+            "the executor executes; it never paints"
+        );
+        assert!(!executor_reg.has("task"));
+
+        // Single-process paints from the tools' own displays, so no views.
+        let single_reg = Arc::new(ToolRegistry::new());
+        let mut single = PluginHost::new(Arc::clone(&single_reg)).unwrap();
+        with_builtin_load(|| single.load_builtins(&all)).unwrap();
+        assert!(single_reg.has("write"));
+        assert!(single_reg.tool_view("write").is_none());
+    }
+
     /// The second call sends `Shutdown` on a sender that is already
     /// disconnected; it must swallow that error and keep rejecting work.
     #[test]
@@ -1569,6 +1893,7 @@ mod tests {
             moves: unbounded_channel().0,
             layered: Arc::default(),
             background: BackgroundTasks::default(),
+            executor_route: ExecutorRoute::default(),
         };
         handle.run_command(
             Arc::from("myplugin"),
@@ -3176,18 +3501,21 @@ mod bundled_manifests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use include_dir::{Dir, DirEntry, File};
-    use maki_agent::tools::{ToolReach, ToolRegistry};
+    use maki_agent::tools::{ToolReach, ToolRegistry, ViewInstance};
     use maki_config::{DEFAULT_BUILTINS, PluginsConfig};
     use strum::VariantArray;
     use test_case::test_case;
+    use tokio::sync::mpsc::unbounded_channel;
 
     use super::{
-        Arc, BUNDLED_PLUGINS, HashMap, PluginHost, bundled_permissions, lib_dir, with_builtin_load,
+        Arc, BUNDLED_PLUGINS, HashMap, Interaction, PluginHost, bundled_permissions, lib_dir,
+        with_builtin_load,
     };
     use crate::agent_autocmd::HostEventKind;
-    use crate::api::util::command::BuiltinAction;
+    use crate::api::util::command::{BuiltinAction, UiAction};
     use crate::docs::{DocKind, api_docs};
     use crate::plugin_permissions::{Permission, SENDS_PROMPT};
+    use crate::test_support::runtime;
 
     const TEST_DIR: &str = "tests";
     const READS_FILES: Option<ToolReach> = Some(ToolReach::Capability {
@@ -3566,5 +3894,526 @@ mod bundled_manifests {
             "the walk reached past init.lua"
         );
         assert!(findings.is_empty(), "{findings:#?}");
+    }
+
+    #[test]
+    fn tool_view_lifecycle_returns_body_and_preserves_warm_clicks() {
+        let registry = Arc::new(ToolRegistry::new());
+        let host = PluginHost::with_role(
+            Arc::clone(&registry),
+            crate::role::HostRole::Brain,
+            Interaction::Tty,
+            true,
+        )
+        .unwrap();
+        host.load_source(
+            "view_lifecycle",
+            r#"maki.api.register_tool_view({
+  tool = "python",
+  start = function(input, ctx)
+    local buf = maki.ui.buf()
+    buf:line("preview " .. input.code)
+    buf:on("click", function() buf:line("clicked") end)
+    ctx:live_buf(buf)
+    return { buf = buf }, "starting python"
+  end,
+  progress = function(state, payload)
+    state.buf:line("progress " .. payload.line[1] .. ":" .. tostring(payload.line[2]))
+  end,
+  done = function(state, input, output, is_error)
+    state.buf:line("done " .. output .. " " .. tostring(is_error))
+  end,
+})"#,
+        )
+        .unwrap();
+        let view = registry.tool_view("python").unwrap();
+        runtime().block_on(async {
+            let (tx, _rx) = unbounded_channel();
+            let ctx = maki_agent::tools::test_support::stub_ctx_with(
+                &maki_agent::AgentMode::Build,
+                Some(&maki_agent::EventSender::new(tx, 0)),
+                None,
+            );
+            let call_id: Arc<str> = Arc::from("view-1");
+            let instance = ViewInstance::new();
+            let outcome = (view.start)(maki_agent::tools::ViewStart {
+                instance,
+                call_id: Arc::clone(&call_id),
+                tool: Arc::from("python"),
+                input: serde_json::json!({"code": "print(1)"}),
+                ctx,
+            })
+            .await
+            .unwrap();
+            assert_eq!(outcome.header.text(), "starting python");
+            let body = outcome.body.expect("start returns its root body");
+            assert_eq!(
+                maki_agent::BufferSnapshot::from_arc(body.read()).text(),
+                "preview print(1)"
+            );
+            (view.progress)(
+                instance,
+                Arc::clone(&call_id),
+                serde_json::json!({"line": ["alpha", null]}),
+            )
+            .await;
+            (view.done)(maki_agent::tools::ViewDone {
+                instance,
+                call_id: Arc::clone(&call_id),
+                input: serde_json::json!({"code": "print(1)"}),
+                output: "42".into(),
+                is_error: false,
+            })
+            .await;
+            assert_eq!(
+                maki_agent::BufferSnapshot::from_arc(body.read()).text(),
+                "preview print(1)\nprogress alpha:nil\ndone 42 false"
+            );
+            host.event_handle().request_click(call_id.to_string(), 1);
+            host.load_source("view_click_barrier", "").unwrap();
+            assert_eq!(
+                maki_agent::BufferSnapshot::from_arc(body.read()).text(),
+                "preview print(1)\nprogress alpha:nil\ndone 42 false\nclicked"
+            );
+        });
+    }
+
+    #[test]
+    fn tool_views_commit_rollback_unload_and_release_replaced_keys() {
+        fn source(marker: &str) -> String {
+            format!(
+                r#"maki.api.register_tool_view({{
+  tool = "python",
+  start = function(input, ctx)
+    local buf = maki.ui.buf()
+    buf:line("start")
+    ctx:live_buf(buf)
+    return {{ buf = buf }}
+  end,
+  progress = function(state, payload)
+    state.buf:line(payload)
+  end,
+  done = function(state)
+    state.buf:line({marker:?})
+  end,
+}})"#
+            )
+        }
+
+        let registry = Arc::new(ToolRegistry::new());
+        let host = PluginHost::with_role(
+            Arc::clone(&registry),
+            crate::role::HostRole::Brain,
+            Interaction::Tty,
+            true,
+        )
+        .unwrap();
+        host.load_source("owned_views", &source("one")).unwrap();
+        let mut old_keys = host.view_key_ids("python").unwrap();
+        old_keys.sort_unstable();
+        assert_eq!(old_keys.len(), 3);
+        host.load_source("owned_views", &source("two")).unwrap();
+        let mut new_keys = host.view_key_ids("python").unwrap();
+        new_keys.sort_unstable();
+        assert_eq!(
+            new_keys, old_keys,
+            "idle replacement reuses the released slots"
+        );
+
+        let active_view = registry.tool_view("python").unwrap();
+        let call_id: Arc<str> = Arc::from("owned-view");
+        let instance = ViewInstance::new();
+        let body = runtime().block_on(async {
+            let body = (active_view.start)(maki_agent::tools::ViewStart {
+                instance,
+                call_id: Arc::clone(&call_id),
+                tool: Arc::from("python"),
+                input: serde_json::json!({}),
+                ctx: maki_agent::tools::test_support::stub_ctx(&maki_agent::AgentMode::Build),
+            })
+            .await
+            .unwrap()
+            .body
+            .unwrap();
+            (active_view.progress)(instance, Arc::clone(&call_id), serde_json::json!("before"))
+                .await;
+            body
+        });
+
+        host.load_source("owned_views", &source("three")).unwrap();
+        runtime().block_on(async {
+            let stale = (active_view.start)(maki_agent::tools::ViewStart {
+                instance: ViewInstance::new(),
+                call_id: Arc::clone(&call_id),
+                tool: Arc::from("python"),
+                input: serde_json::json!({}),
+                ctx: maki_agent::tools::test_support::stub_ctx(&maki_agent::AgentMode::Build),
+            })
+            .await;
+            assert!(
+                stale.is_none(),
+                "an old registration cannot start the new view"
+            );
+            (active_view.progress)(instance, Arc::clone(&call_id), serde_json::json!("after"))
+                .await;
+            (active_view.done)(maki_agent::tools::ViewDone {
+                instance,
+                call_id: Arc::clone(&call_id),
+                input: serde_json::json!({}),
+                output: String::new(),
+                is_error: false,
+            })
+            .await;
+        });
+        assert_eq!(
+            maki_agent::BufferSnapshot::from_arc(body.read()).text(),
+            "start\nbefore\nafter\ntwo"
+        );
+
+        host.unload("-owned-views")
+            .unwrap_or_else(|error| panic!("unknown aliases cannot remove the owner: {error}"));
+        assert!(registry.tool_view("python").is_some());
+        host.unload("owned_views").unwrap();
+        assert!(registry.tool_view("python").is_none());
+        assert!(host.view_key_ids("python").unwrap().is_empty());
+        let failed = host.load_source(
+            "owned_views",
+            &format!("{}\nerror('rollback view')", source("failed")),
+        );
+        assert!(failed.is_err());
+        assert!(registry.tool_view("python").is_none());
+        assert!(host.view_key_ids("python").unwrap().is_empty());
+
+        host.load_source("owned_views", &source("three")).unwrap();
+        assert!(registry.tool_view("python").is_some());
+        assert_eq!(host.view_key_ids("python").unwrap().len(), 3);
+    }
+
+    #[test]
+    fn duplicate_display_ids_have_independent_active_view_instances() {
+        let registry = Arc::new(ToolRegistry::new());
+        let host = PluginHost::with_role(
+            Arc::clone(&registry),
+            crate::role::HostRole::Brain,
+            Interaction::Tty,
+            true,
+        )
+        .unwrap();
+        host.load_source(
+            "duplicate_view_ids",
+            r#"maki.api.register_tool_view({
+  tool = "python",
+  start = function(input, ctx)
+    local buf = maki.ui.buf()
+    buf:line("start " .. input.code)
+    ctx:live_buf(buf)
+    return { buf = buf }
+  end,
+  progress = function(state, payload)
+    state.buf:line("progress " .. payload.text)
+  end,
+  done = function(state, input, output, is_error)
+    state.buf:line("done " .. output .. " " .. tostring(is_error))
+  end,
+})"#,
+        )
+        .unwrap();
+        let view = registry.tool_view("python").unwrap();
+        runtime().block_on(async {
+            let call_id: Arc<str> = Arc::from("shared-display");
+            let start = |input: &'static str, instance| {
+                let view = view.clone();
+                let call_id = Arc::clone(&call_id);
+                async move {
+                    (view.start)(maki_agent::tools::ViewStart {
+                        instance,
+                        call_id,
+                        tool: Arc::from("python"),
+                        input: serde_json::json!({"code": input}),
+                        ctx: maki_agent::tools::test_support::stub_ctx(
+                            &maki_agent::AgentMode::Build,
+                        ),
+                    })
+                    .await
+                    .unwrap()
+                    .body
+                    .unwrap()
+                }
+            };
+            let first_instance = ViewInstance::new();
+            let second_instance = ViewInstance::new();
+            let first = start("first", first_instance).await;
+            let second = start("second", second_instance).await;
+
+            (view.done)(maki_agent::tools::ViewDone {
+                instance: first_instance,
+                call_id: Arc::clone(&call_id),
+                input: serde_json::json!({"code": "first"}),
+                output: "one".into(),
+                is_error: false,
+            })
+            .await;
+            (view.progress)(
+                second_instance,
+                Arc::clone(&call_id),
+                serde_json::json!({"text": "still-live"}),
+            )
+            .await;
+            (view.done)(maki_agent::tools::ViewDone {
+                instance: first_instance,
+                call_id: Arc::clone(&call_id),
+                input: serde_json::json!({"code": "first"}),
+                output: "stale".into(),
+                is_error: true,
+            })
+            .await;
+            (view.done)(maki_agent::tools::ViewDone {
+                instance: second_instance,
+                call_id,
+                input: serde_json::json!({"code": "second"}),
+                output: "two".into(),
+                is_error: false,
+            })
+            .await;
+
+            assert_eq!(
+                maki_agent::BufferSnapshot::from_arc(first.read()).text(),
+                "start first\ndone one false"
+            );
+            assert_eq!(
+                maki_agent::BufferSnapshot::from_arc(second.read()).text(),
+                "start second\nprogress still-live\ndone two false"
+            );
+        });
+    }
+
+    #[test]
+    fn view_done_drains_an_inflight_progress_callback() {
+        let registry = Arc::new(ToolRegistry::new());
+        let mut host = PluginHost::with_role(
+            Arc::clone(&registry),
+            crate::role::HostRole::Brain,
+            Interaction::Tty,
+            true,
+        )
+        .unwrap();
+        host.load_source(
+            "view_progress_gate",
+            r#"maki.api.register_tool_view({
+  tool = "python",
+  start = function(input, ctx)
+    local buf = maki.ui.buf()
+    buf:line("preview")
+    ctx:live_buf(buf)
+    return { buf = buf }
+  end,
+  progress = function(state)
+    local answer, err = maki.ui.input()
+    if err then error(err) end
+    state.buf:line("progress")
+  end,
+  done = function(state)
+    state.buf:line("done")
+  end,
+})"#,
+        )
+        .unwrap();
+        let view = registry.tool_view("python").unwrap();
+        let mut ui = host.take_ui_action_rx().unwrap();
+        runtime().block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let ctx = maki_agent::tools::test_support::stub_ctx(&maki_agent::AgentMode::Build);
+                let call_id: Arc<str> = Arc::from("gated-view");
+                let instance = ViewInstance::new();
+                let body = (view.start)(maki_agent::tools::ViewStart {
+                    instance,
+                    call_id: Arc::clone(&call_id),
+                    tool: Arc::from("python"),
+                    input: serde_json::json!({}),
+                    ctx,
+                })
+                .await
+                .unwrap()
+                .body
+                .unwrap();
+                let mut progress = Box::pin((view.progress)(
+                    instance,
+                    Arc::clone(&call_id),
+                    serde_json::json!({"arbitrary": [true, null]}),
+                ));
+                let reply_tx = loop {
+                    tokio::select! {
+                        action = ui.recv() => {
+                            if let Some(UiAction::Input { reply_tx, .. }) = action {
+                                break reply_tx;
+                            }
+                        }
+                        _ = &mut progress => panic!("progress finished before its gate opened"),
+                    }
+                };
+                let mut done = Box::pin((view.done)(maki_agent::tools::ViewDone {
+                    instance,
+                    call_id,
+                    input: serde_json::json!({}),
+                    output: "result".into(),
+                    is_error: false,
+                }));
+                std::future::poll_fn(|cx| {
+                    use std::future::Future;
+                    assert!(done.as_mut().poll(cx).is_pending());
+                    assert_eq!(
+                        maki_agent::BufferSnapshot::from_arc(body.read()).text(),
+                        "preview"
+                    );
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                reply_tx.send(Ok(serde_json::Value::Null)).unwrap();
+                tokio::join!(progress, done);
+                assert_eq!(
+                    maki_agent::BufferSnapshot::from_arc(body.read()).text(),
+                    "preview\nprogress\ndone"
+                );
+            })
+            .await
+            .expect("gated view lifecycle timed out");
+        });
+    }
+
+    #[test]
+    fn tool_view_start_error_falls_back_without_a_live_body() {
+        let registry = Arc::new(ToolRegistry::new());
+        let host = PluginHost::with_role(
+            Arc::clone(&registry),
+            crate::role::HostRole::Brain,
+            Interaction::Tty,
+            true,
+        )
+        .unwrap();
+        host.load_source(
+            "view_error",
+            r#"maki.api.register_tool_view({
+  tool = "python",
+  start = function() error("bad view") end,
+  done = function() end,
+})"#,
+        )
+        .unwrap();
+        let view = registry.tool_view("python").unwrap();
+        runtime().block_on(async {
+            let ctx = maki_agent::tools::test_support::stub_ctx(&maki_agent::AgentMode::Build);
+            let outcome = (view.start)(maki_agent::tools::ViewStart {
+                instance: ViewInstance::new(),
+                call_id: Arc::from("view-error"),
+                tool: Arc::from("python"),
+                input: serde_json::json!({}),
+                ctx,
+            })
+            .await
+            .unwrap();
+            assert_eq!(outcome.header.text(), "python");
+            assert!(outcome.body.is_none());
+            (view.done)(maki_agent::tools::ViewDone {
+                instance: ViewInstance::new(),
+                call_id: Arc::from("view-error"),
+                input: serde_json::json!({}),
+                output: "failed".into(),
+                is_error: true,
+            })
+            .await;
+        });
+    }
+
+    #[test]
+    fn view_restore_replays_start_done_and_clicks_without_live_events() {
+        let registry = Arc::new(ToolRegistry::new());
+        let host = PluginHost::with_role(
+            Arc::clone(&registry),
+            crate::role::HostRole::Brain,
+            Interaction::Tty,
+            true,
+        )
+        .unwrap();
+        host.load_source(
+            "restore_view",
+            r#"maki.api.register_tool_view({
+  tool = "python",
+  start = function(input, ctx)
+    local buf = maki.ui.buf()
+    buf:line("preview " .. input.code)
+    buf:on("click", function() buf:line("click replay") end)
+    local ok, err = ctx:live_buf(buf)
+    if not ok then error(err) end
+    local header = maki.ui.buf({ scratch = true })
+    header:line({ { "styled ", "dim" }, { "python", "tool" } })
+    return { buf = buf }, header
+  end,
+  done = function(state, input, output)
+    state.buf:line("done " .. output)
+  end,
+})"#,
+        )
+        .unwrap();
+        let (tx, mut rx) = unbounded_channel();
+        let handle = host.event_handle();
+        handle.request_restore(
+            crate::RestoreItem {
+                tool: Arc::from("python"),
+                tool_use_id: "restore-view".into(),
+                output: "result text".into(),
+                input: serde_json::json!({"code": "print(1)"}),
+                is_error: false,
+                tool_output_lines: Default::default(),
+                theme_gen: None,
+                clicks: vec![1],
+                state: None,
+                session_id: None,
+                task_id: None,
+                reason: crate::RestoreReason::default(),
+            },
+            maki_agent::EventSender::new(tx, 0),
+        );
+        handle.wait_restore_complete_for_test();
+        let envelopes: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(
+            envelopes.iter().all(|envelope| !matches!(
+                envelope.event,
+                maki_agent::AgentEvent::LiveToolBuf { .. }
+            ))
+        );
+        let body = envelopes
+            .iter()
+            .find_map(|envelope| match &envelope.event {
+                maki_agent::AgentEvent::ToolSnapshot { snapshot, .. } => Some(snapshot.text()),
+                _ => None,
+            })
+            .expect("view body snapshot");
+        assert_eq!(body, "preview print(1)\ndone result text\nclick replay");
+        let header = envelopes
+            .iter()
+            .find_map(|envelope| match &envelope.event {
+                maki_agent::AgentEvent::ToolHeaderSnapshot { snapshot, .. } => {
+                    Some(snapshot.text())
+                }
+                _ => None,
+            })
+            .expect("view header snapshot");
+        assert_eq!(header, "styled python");
+    }
+
+    #[test]
+    fn executor_host_rejects_tool_view_registration() {
+        let host = PluginHost::executor(Arc::new(ToolRegistry::new())).unwrap();
+        let error = host
+            .load_source(
+                "executor_view",
+                r#"maki.api.register_tool_view({ tool = "x", done = function() end })"#,
+            )
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("not available in executor-role plugins")
+        );
     }
 }

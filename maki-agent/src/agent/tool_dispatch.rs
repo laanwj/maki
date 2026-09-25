@@ -15,9 +15,11 @@ use tracing::{debug, error, warn};
 use crate::agent::CallInstructions;
 use crate::call_scope::{CallGuard, CallScope};
 use crate::cancel::CancelToken;
-use crate::mcp::transport::ToolReply;
 use crate::mcp::{
-    McpSession, TOOL_SEARCH_TOOL_NAME, ToolDeferral, UNKNOWN_MCP, internal_tool_name, is_wire_name,
+    McpSession, TOOL_SEARCH_TOOL_NAME, ToolDeferral, UNKNOWN_MCP,
+    executor::CallMetadata,
+    internal_tool_name, is_wire_name,
+    transport::{RoutedToolCall, ToolNotification},
 };
 use crate::permissions::{LayerAnswer, PermissionCheck, PromptLayers};
 use crate::tools::hook::{
@@ -26,7 +28,8 @@ use crate::tools::hook::{
 use crate::tools::registry::{BoxFuture, InstalledHook, RegisteredTool, Tool, ToolInvocation};
 use crate::tools::{
     CallOrigin, FileKey, LocalTool, LocalToolFn, MovedCall, MovedLand, NestedImages,
-    PermissionScopes, ToolAudience, ToolContext, ToolExecResult, ToolLive, truncate_bytes,
+    PermissionScopes, ToolAudience, ToolContext, ToolExecResult, ToolLive, ViewDone, ViewHook,
+    ViewInstance, ViewStart, truncate_bytes,
 };
 use crate::{
     AgentError, AgentEvent, AgentSeed, CallRecord, TextOutput, ToolDoneEvent, ToolOutput,
@@ -689,9 +692,17 @@ fn resolve<'a>(ctx: &'a ToolContext, name: &'a str) -> Resolved<'a> {
     // Names coming back from model JSON (batch children, `call_tool`, the
     // interpreter bridge) never passed through streaming.rs, so clean up here.
     let name = super::streaming::canonical_tool_name(name);
+    let split_write = ctx.mcp.as_ref().is_some_and(|mcp| {
+        mcp.is_executor_split() && maki_config::FILE_WRITE_TOOLS.contains(&name)
+    });
+    let local_plan_write = split_write && ctx.mode.plan_path().is_some();
     let route = if let Some(local) = ctx.local_tools.get(name) {
         Route::Local(local)
-    } else if let Some(entry) = ctx.registry.get(name) {
+    } else if let Some(entry) = ctx
+        .registry
+        .get(name)
+        .filter(|_| !split_write || local_plan_write)
+    {
         if ctx.tool_filter.matches(name) {
             Route::Native(entry)
         } else {
@@ -699,7 +710,12 @@ fn resolve<'a>(ctx: &'a ToolContext, name: &'a str) -> Resolved<'a> {
         }
     } else if let Some(mcp) = ctx.mcp.as_ref() {
         match mcp.resolve(name) {
-            Some(qualified) => Route::Mcp(mcp, qualified),
+            Some(qualified)
+                if mcp.executor_tool_allowed(&qualified, ctx.audience, &ctx.executor_filter) =>
+            {
+                Route::Mcp(mcp, qualified)
+            }
+            Some(_) => Route::Unknown,
             None if name == TOOL_SEARCH_TOOL_NAME => Route::ToolSearch(mcp),
             None => Route::Unknown,
         }
@@ -776,7 +792,7 @@ pub fn callable(ctx: &ToolContext) -> Vec<Callable> {
         ));
     }
     if let Some(mcp) = ctx.mcp.as_ref() {
-        let mut names = mcp.wire_names();
+        let mut names = mcp.wire_names_filtered(ctx.audience, &ctx.executor_filter);
         names.push(TOOL_SEARCH_TOOL_NAME.to_owned());
         names.sort();
         for name in names {
@@ -898,6 +914,11 @@ async fn run_native_tool(
 ) -> Ran {
     let tool_id: Arc<str> = Arc::from(entry.tool.name());
     let started = Instant::now();
+    let view = ctx
+        .registry
+        .tool_view(&tool_id)
+        .filter(|_| origin.is_model() && !entry.tool.has_own_display());
+    let completion = ViewCompletion::new(view.clone(), &id, input);
 
     let done_error = |msg: String| -> Ran {
         ToolDoneEvent {
@@ -917,7 +938,9 @@ async fn run_native_tool(
                 error = %e,
                 "tool input parse failed"
             );
-            return done_error(e.to_string());
+            let message = e.to_string();
+            completion.finish(message.clone(), true).await;
+            return done_error(message);
         }
     };
 
@@ -930,15 +953,36 @@ async fn run_native_tool(
     if let Some(key) = &mutated
         && let Some(reason) = mutation_block(ctx, name, key)
     {
+        completion.finish(reason.clone(), true).await;
         return done_error(reason);
     }
 
-    let header_result = invocation.start_header().await;
+    let (summary, render_header, view_body) = if let Some(view) = &view {
+        match (view.start)(ViewStart {
+            instance: completion.instance,
+            call_id: Arc::from(id.as_str()),
+            tool: Arc::clone(&tool_id),
+            input: input.clone(),
+            ctx: ctx.clone(),
+        })
+        .await
+        {
+            Some(outcome) => (
+                outcome.header.text(),
+                outcome.header.snapshot(),
+                outcome.body,
+            ),
+            None => (tool_id.to_string(), None, None),
+        }
+    } else {
+        let header = invocation.start_header().await;
+        (header.text(), header.snapshot(), None)
+    };
     let start = ToolStartEvent {
         id: id.clone(),
         tool: Arc::clone(&tool_id),
-        summary: header_result.text(),
-        render_header: header_result.snapshot(),
+        summary,
+        render_header,
         annotation: invocation.start_annotation(),
         input: None,
         raw_input: Some(input.clone()),
@@ -946,12 +990,19 @@ async fn run_native_tool(
     };
     if origin.is_model() {
         let _ = ctx.event_tx.send(AgentEvent::ToolStart(Box::new(start)));
+        if let Some(body) = view_body {
+            let _ = ctx.event_tx.send(AgentEvent::LiveToolBuf {
+                id: id.clone(),
+                body,
+            });
+        }
     }
 
     invocation.start(ctx).await;
 
     if let Err(e) = enforce_permission(invocation.as_ref(), name, input, ctx, &id, ask, hook).await
     {
+        completion.finish(e.clone(), true).await;
         return done_error(e);
     }
 
@@ -968,6 +1019,7 @@ async fn run_native_tool(
             if ctx.config.stale_read_check
                 && let Err(message) = ctx.file_access.check_before_edit(key)
             {
+                completion.finish(message.clone(), true).await;
                 return done_error(message);
             }
             Some(guard)
@@ -1006,6 +1058,12 @@ async fn run_native_tool(
             "tool failed"
         ),
     }
+    let view_output = match &result.output {
+        Ok(output) => output.as_display_text(),
+        Err(message) => message.clone(),
+    };
+    let is_error = result.output.is_err();
+    completion.finish(view_output, is_error).await;
     ran(id, tool_id, result)
 }
 
@@ -1095,7 +1153,13 @@ fn run_tool_search(
     let view = RoutedView::tool_search(input);
     emit_raw_start(ctx, origin, &id, &tool_id, view.summary.clone(), input);
     let deferral = ToolDeferral::for_model(&ctx.model);
-    let (output, is_error) = match mcp.search_tools(search_query(input), origin, deferral) {
+    let (output, is_error) = match mcp.search_tools_filtered(
+        search_query(input),
+        origin,
+        deferral,
+        ctx.audience,
+        &ctx.executor_filter,
+    ) {
         Ok(found) => (found, false),
         Err(e) => (e.into(), true),
     };
@@ -1314,6 +1378,66 @@ async fn gate_on_input(
     .await
 }
 
+/// Queues the final callback even if dispatch itself is dropped mid-call. The
+/// normal path consumes this guard, drains progress, then runs `done` once.
+struct ViewCompletion {
+    view: Option<ViewHook>,
+    instance: ViewInstance,
+    call_id: Arc<str>,
+    input: Value,
+    finished: bool,
+}
+
+impl ViewCompletion {
+    fn new(view: Option<ViewHook>, id: &str, input: &Value) -> Self {
+        Self {
+            view,
+            instance: ViewInstance::new(),
+            call_id: Arc::from(id),
+            input: input.clone(),
+            finished: false,
+        }
+    }
+
+    async fn finish(mut self, output: String, is_error: bool) {
+        self.finished = true;
+        let Some(view) = self.view.take() else {
+            return;
+        };
+        (view.done)(ViewDone {
+            instance: self.instance,
+            call_id: Arc::clone(&self.call_id),
+            input: self.input.clone(),
+            output,
+            is_error,
+        })
+        .await;
+    }
+}
+
+impl Drop for ViewCompletion {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let Some(view) = self.view.take() else {
+            return;
+        };
+        let callback = (view.done)(ViewDone {
+            instance: self.instance,
+            call_id: Arc::clone(&self.call_id),
+            input: self.input.clone(),
+            output: String::new(),
+            is_error: true,
+        });
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(callback);
+        } else {
+            warn!(call_id = %self.call_id, "dropped tool view has no runtime for its done callback");
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_mcp_tool(
     ctx: &ToolContext,
@@ -1325,51 +1449,157 @@ async fn execute_mcp_tool(
     ask: Option<&str>,
     hook: Option<&Hook<'_>>,
 ) -> ToolDoneEvent {
-    let view = RoutedView::mcp(&tool);
-    emit_raw_start(ctx, origin, id, &tool, view.summary.clone(), input);
+    let routed = RoutedView::mcp(&tool);
+    let view = ctx.registry.tool_view(&tool).filter(|_| origin.is_model());
+    let completion = ViewCompletion::new(view.clone(), id, input);
+    if let Some(view) = &view {
+        let outcome = (view.start)(ViewStart {
+            instance: completion.instance,
+            call_id: Arc::from(id),
+            tool: Arc::clone(&tool),
+            input: input.clone(),
+            ctx: ctx.clone(),
+        })
+        .await;
+        let (summary, render_header, body) = match outcome {
+            Some(outcome) => (
+                outcome.header.text(),
+                outcome.header.snapshot(),
+                outcome.body,
+            ),
+            None => (tool.to_string(), None, None),
+        };
+        let start = ToolStartEvent {
+            id: id.to_owned(),
+            tool: Arc::clone(&tool),
+            summary,
+            render_header,
+            annotation: None,
+            input: None,
+            raw_input: Some(input.clone()),
+            output: None,
+        };
+        let _ = ctx.event_tx.send(AgentEvent::ToolStart(Box::new(start)));
+        if let Some(body) = body {
+            let _ = ctx.event_tx.send(AgentEvent::LiveToolBuf {
+                id: id.to_owned(),
+                body,
+            });
+        }
+    } else {
+        emit_raw_start(ctx, origin, id, &tool, routed.summary.clone(), input);
+    }
     let done = |output: TextOutput, is_error: bool| {
         ToolDoneEvent::new(
             id.to_owned(),
             Arc::clone(&tool),
-            view.output(output),
+            routed.output(output),
             is_error,
         )
     };
 
-    let perm_tool = match ToolKey::parse(&tool) {
-        Ok(k) => k,
-        Err(e) => {
-            return done(format!("invalid MCP tool key '{tool}': {e}").into(), true);
+    let result: Result<(TextOutput, bool), String> = async {
+        // Bare executor names never reach the native mutable-path gate.
+        if ctx.mode.plan_path().is_some()
+            && mcp.is_executor_core_tool(&tool)
+            && maki_config::FILE_WRITE_TOOLS.contains(&&*tool)
+        {
+            return Err(crate::tools::PLAN_WRITE_RESTRICTED.to_owned());
         }
-    };
-    if let Err(e) = gate_on_input(ctx, &perm_tool, id, input, ask, hook).await {
-        return done(e.into(), true);
-    }
+        let perm_tool =
+            ToolKey::parse(&tool).map_err(|e| format!("invalid MCP tool key '{tool}': {e}"))?;
+        gate_on_input(ctx, &perm_tool, id, input, ask, hook).await?;
 
-    // Only a permitted call loads the tool.
-    let loaded_tools = mcp.load_called(&tool, origin, ToolDeferral::for_model(&ctx.model));
-    let (reply, is_error) = match mcp.call_tool(&tool, input).await {
-        Ok(mut reply) => {
-            ctx.call_instructions
-                .record(std::mem::take(&mut reply.instructions));
-            (reply, false)
-        }
-        Err(e) => (
-            ToolReply {
-                text: e.to_string(),
-                ..Default::default()
-            },
-            true,
-        ),
+        // Only a permitted call loads the tool or subscribes to its notifications.
+        let loaded_tools = mcp.load_called(&tool, origin, ToolDeferral::for_model(&ctx.model));
+        let (notification_tx, mut notification_rx) = tokio::sync::mpsc::unbounded_channel();
+        let call_id: Arc<str> = Arc::from(id);
+        let pump_id = Arc::clone(&call_id);
+        let pump_events = ctx.event_tx.clone();
+        let pump_view = view.clone();
+        let pump_instance = completion.instance;
+        let mut pump = AbortOnDropHandle::new(tokio::spawn(async move {
+            while let Some(notification) = notification_rx.recv().await {
+                match notification {
+                    ToolNotification::Output(content) => {
+                        pump_events.try_send(AgentEvent::ToolOutput {
+                            id: pump_id.to_string(),
+                            content,
+                        });
+                    }
+                    ToolNotification::Progress(payload) => {
+                        let Some(view) = &pump_view else {
+                            continue;
+                        };
+                        (view.progress)(pump_instance, Arc::clone(&pump_id), payload.clone()).await;
+                        pump_events.try_send(AgentEvent::ToolProgress {
+                            id: pump_id.to_string(),
+                            payload,
+                        });
+                    }
+                }
+            }
+        }));
+        let metadata = CallMetadata {
+            session_id: ctx.session_id.as_ref().map(|id| id.as_str().to_owned()),
+            task_id: ctx.task_id.as_deref().map(str::to_owned),
+            output_mode: ctx.output_mode,
+            planning: ctx.mode.plan_path().is_some(),
+        };
+        let result = ctx
+            .cancel
+            .race(mcp.call_routed_tool(
+                &tool,
+                input,
+                RoutedToolCall {
+                    metadata,
+                    call_id,
+                    events: ctx.event_tx.clone(),
+                    notifications: notification_tx,
+                },
+            ))
+            .await;
+        // Dropping the raw call drops its route and closes the sender. Awaiting
+        // the serial pump then delivers every accepted payload before `done`.
+        (&mut pump)
+            .await
+            .map_err(|error| format!("tool notification pump failed: {error}"))?;
+        Ok(match result {
+            Ok(Ok(mut reply)) => {
+                ctx.call_instructions
+                    .record(std::mem::take(&mut reply.instructions));
+                (
+                    TextOutput {
+                        loaded_tools,
+                        images: reply.images,
+                        ..reply.text.into()
+                    },
+                    false,
+                )
+            }
+            Ok(Err(e)) => (
+                TextOutput {
+                    loaded_tools,
+                    ..e.to_string().into()
+                },
+                true,
+            ),
+            Err(cancelled) => (
+                TextOutput {
+                    loaded_tools,
+                    ..cancelled.into()
+                },
+                true,
+            ),
+        })
+    }
+    .await;
+    let (output, is_error) = match result {
+        Ok(done) => done,
+        Err(error) => (error.into(), true),
     };
-    done(
-        TextOutput {
-            loaded_tools,
-            images: reply.images,
-            ..reply.text.into()
-        },
-        is_error,
-    )
+    completion.finish(output.text.clone(), is_error).await;
+    done(output, is_error)
 }
 
 /// Deduplicates doom-loop repeats, then runs remaining calls in parallel.
@@ -1570,6 +1800,7 @@ mod tests {
     use test_case::test_case;
     use tokio::sync::Mutex as AsyncMutex;
     use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+    use tokio::sync::oneshot;
     use tokio::time::sleep;
 
     use super::*;
@@ -1730,7 +1961,11 @@ mod tests {
         with_mcp(stub_ctx(&AgentMode::Build), mcp)
     }
 
-    struct ReplyTransport(Mutex<Option<Result<ToolReply, McpError>>>);
+    struct ReplyTransport {
+        reply: Mutex<Option<Result<ToolReply, McpError>>>,
+        notifications: Mutex<Vec<ToolNotification>>,
+        parked: bool,
+    }
 
     impl McpTransport for ReplyTransport {
         fn call_tool<'a>(
@@ -1738,13 +1973,36 @@ mod tests {
             _name: &'a str,
             _args: &'a Value,
         ) -> crate::mcp::transport::BoxFuture<'a, Result<ToolReply, McpError>> {
+            if self.parked {
+                return Box::pin(std::future::pending());
+            }
             let reply = self
-                .0
+                .reply
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .take()
                 .expect("scripted MCP reply");
             Box::pin(async move { reply })
+        }
+
+        fn call_tool_with_route<'a>(
+            &'a self,
+            name: &'a str,
+            args: &'a Value,
+            route: RoutedToolCall,
+        ) -> crate::mcp::transport::BoxFuture<'a, Result<ToolReply, McpError>> {
+            for notification in self
+                .notifications
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .drain(..)
+            {
+                route
+                    .notifications
+                    .send(notification)
+                    .expect("route's progress pump is alive");
+            }
+            self.call_tool_with_metadata(name, args, route.metadata)
         }
 
         fn get_prompt<'a>(
@@ -1776,8 +2034,72 @@ mod tests {
     fn replying_mcp(reply: Result<ToolReply, McpError>) -> McpSession {
         session_with_transport(
             &[(PROBE_QUALIFIED, "")],
-            Arc::new(ReplyTransport(Mutex::new(Some(reply)))),
+            Arc::new(ReplyTransport {
+                reply: Mutex::new(Some(reply)),
+                notifications: Mutex::new(Vec::new()),
+                parked: false,
+            }),
         )
+    }
+
+    fn replying_executor(
+        reply: Result<ToolReply, McpError>,
+        notifications: Vec<ToolNotification>,
+        tool: &str,
+    ) -> McpSession {
+        crate::mcp::test_support::executor_session_with_transport(
+            &[(tool, "")],
+            Arc::new(ReplyTransport {
+                reply: Mutex::new(Some(reply)),
+                notifications: Mutex::new(notifications),
+                parked: false,
+            }),
+        )
+    }
+
+    fn recording_view(calls: Arc<Mutex<Vec<String>>>) -> ViewHook {
+        let start_calls = Arc::clone(&calls);
+        let progress_calls = Arc::clone(&calls);
+        ViewHook {
+            start: Arc::new(move |start: ViewStart| {
+                start_calls
+                    .lock()
+                    .unwrap()
+                    .push(format!("start:{}", start.input["code"]));
+                Box::pin(async {
+                    let body = Arc::new(crate::SharedBuf::new());
+                    body.append(crate::SnapshotLine::plain("preview".into()));
+                    Some(crate::tools::ViewStartOutcome {
+                        header: crate::tools::HeaderResult::plain("custom header".into()),
+                        body: Some(body),
+                    })
+                })
+            }),
+            progress: Arc::new(move |_, id, payload| {
+                progress_calls
+                    .lock()
+                    .unwrap()
+                    .push(format!("progress:{id}:{payload}"));
+                Box::pin(async {})
+            }),
+            done: Arc::new(move |done: ViewDone| {
+                calls.lock().unwrap().push(format!(
+                    "done:{}:{}",
+                    done.output.replace('\n', "\\n"),
+                    done.is_error
+                ));
+                Box::pin(async {})
+            }),
+        }
+    }
+
+    fn register_view(registry: &ToolRegistry, tool: &str, view: ViewHook) {
+        registry.set_view(
+            tool,
+            Arc::from(TEST_PLUGIN),
+            crate::tools::ViewRegistration::new(),
+            view,
+        );
     }
 
     fn image_source(media_type: ImageMediaType, data: &'static str) -> ImageSource {
@@ -3218,6 +3540,279 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn executor_view_receives_full_text_and_arbitrary_progress_before_done() {
+        let payload = json!({"kind": "line", "value": [1, true, null, "not-a-number"]});
+        let notifications = vec![
+            ToolNotification::Output("first".into()),
+            ToolNotification::Progress(payload.clone()),
+            ToolNotification::Output("first\nsecond".into()),
+        ];
+        let mcp = replying_executor(
+            Ok(ToolReply {
+                text: "result".into(),
+                ..Default::default()
+            }),
+            notifications,
+            PROBE_QUALIFIED,
+        );
+        let (tx, mut events) = unbounded_channel();
+        let event_tx = EventSender::new(tx, 0);
+        let mut ctx = stub_ctx_with(&AgentMode::Build, Some(&event_tx), None);
+        ctx.mcp = Some(mcp);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        register_view(
+            &ctx.registry,
+            PROBE_QUALIFIED,
+            recording_view(Arc::clone(&calls)),
+        );
+
+        let done = dispatch(&ctx, PROBE_WIRE, &json!({"code": "print(1)"})).await;
+
+        assert!(!done.is_error, "{}", done.output.as_text());
+        let events: Vec<Envelope> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        assert!(
+            matches!(&events[0].event, AgentEvent::ToolStart(start) if start.summary == "custom header" && start.raw_input == Some(json!({"code": "print(1)"})))
+        );
+        assert!(
+            matches!(&events[1].event, AgentEvent::LiveToolBuf { id, body } if id == TEST_ID && body.read()[0].spans[0].text == "preview")
+        );
+        let output: Vec<&str> = events
+            .iter()
+            .filter_map(|envelope| match &envelope.event {
+                AgentEvent::ToolOutput { id, content } if id == TEST_ID => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(output, ["first", "first\nsecond"]);
+        let wake_count = events
+            .iter()
+            .filter(|envelope| matches!(&envelope.event, AgentEvent::ToolProgress { id, payload: seen } if id == TEST_ID && *seen == payload))
+            .count();
+        assert_eq!(wake_count, 1);
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            [
+                "start:\"print(1)\"".to_owned(),
+                format!("progress:{TEST_ID}:{payload}"),
+                "done:result:false".to_owned(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn view_done_runs_once_on_rpc_and_permission_errors() {
+        for (deny, expected_error) in [
+            (false, "server executor returned error -1: rpc failed"),
+            (true, PERMISSION_DENIED_PREFIX),
+        ] {
+            let mcp = replying_executor(
+                Err(McpError::RpcError {
+                    server: "executor".into(),
+                    code: -1,
+                    message: "rpc failed".into(),
+                }),
+                Vec::new(),
+                PROBE_QUALIFIED,
+            );
+            let mut ctx = mcp_ctx(&mcp);
+            if deny {
+                ctx = denying_ctx(ToolKey::parse(PROBE_QUALIFIED).unwrap());
+                ctx.mcp = Some(mcp);
+            }
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            register_view(
+                &ctx.registry,
+                PROBE_QUALIFIED,
+                recording_view(Arc::clone(&calls)),
+            );
+            let done = dispatch(&ctx, PROBE_WIRE, &json!({})).await;
+            assert!(done.is_error);
+            assert!(done.output.as_text().contains(expected_error));
+            assert_eq!(
+                calls.lock().unwrap().as_slice(),
+                [
+                    "start:null".to_owned(),
+                    format!("done:{}:true", done.output.as_text().replace('\n', "\\n")),
+                ]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_an_mcp_call_finishes_its_view_and_forwards_no_progress() {
+        let mcp = replying_executor(
+            Ok(ToolReply::default()),
+            vec![ToolNotification::Output("never observed".into())],
+            PROBE_QUALIFIED,
+        );
+        let mut ctx = mcp_ctx(&mcp);
+        ctx.cancel = cancelled_token();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        register_view(
+            &ctx.registry,
+            PROBE_QUALIFIED,
+            recording_view(Arc::clone(&calls)),
+        );
+        let (tx, mut events) = unbounded_channel();
+        ctx.event_tx = EventSender::new(tx, 0);
+        let done = dispatch(&ctx, PROBE_WIRE, &json!({})).await;
+        assert!(done.is_error);
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0], "start:null");
+        assert_eq!(calls[1], format!("done:{}:true", done.output.as_text()));
+        assert!(
+            std::iter::from_fn(|| events.try_recv().ok()).all(|envelope| !matches!(
+                envelope.event,
+                AgentEvent::ToolOutput { .. } | AgentEvent::ToolProgress { .. }
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn dropping_an_mcp_dispatch_still_runs_view_done_once() {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let started_by_view = Arc::clone(&started);
+        let (done_tx, done_rx) = oneshot::channel();
+        let done_tx = Arc::new(Mutex::new(Some(done_tx)));
+        let done_tx_for_view = Arc::clone(&done_tx);
+        let mcp = crate::mcp::test_support::executor_session_with_transport(
+            &[(PROBE_QUALIFIED, "")],
+            Arc::new(ReplyTransport {
+                reply: Mutex::new(Some(Ok(ToolReply::default()))),
+                notifications: Mutex::new(Vec::new()),
+                parked: true,
+            }),
+        );
+        let ctx = mcp_ctx(&mcp);
+        register_view(
+            &ctx.registry,
+            PROBE_QUALIFIED,
+            ViewHook {
+                start: Arc::new(move |_| {
+                    started_by_view.notify_one();
+                    Box::pin(async {
+                        Some(crate::tools::ViewStartOutcome {
+                            header: crate::tools::HeaderResult::plain("running".into()),
+                            body: None,
+                        })
+                    })
+                }),
+                progress: Arc::new(|_, _, _| Box::pin(async {})),
+                done: Arc::new(move |done| {
+                    let sender = done_tx_for_view.lock().unwrap().take();
+                    if let Some(sender) = sender {
+                        sender.send((done.output, done.is_error)).unwrap();
+                    }
+                    Box::pin(async {})
+                }),
+            },
+        );
+        let call = tokio::spawn(async move {
+            dispatch(&ctx, PROBE_WIRE, &json!({})).await;
+        });
+        started.notified().await;
+        call.abort();
+        assert!(call.await.unwrap_err().is_cancelled());
+        let (output, is_error) = tokio::time::timeout(Duration::from_secs(5), done_rx)
+            .await
+            .expect("abandoned view done timed out")
+            .unwrap();
+        assert_eq!(output, "");
+        assert!(is_error);
+    }
+
+    #[tokio::test]
+    async fn start_reply_done_then_outer_drop_before_poll() {
+        let mcp = crate::mcp::test_support::executor_session_with_transport(
+            &[(PROBE_QUALIFIED, "")],
+            Arc::new(ReplyTransport {
+                reply: Mutex::new(Some(Ok(ToolReply::default()))),
+                notifications: Mutex::new(Vec::new()),
+                parked: true,
+            }),
+        );
+        let ctx = mcp_ctx(&mcp);
+        let (start_tx, start_rx) = oneshot::channel::<Option<crate::tools::ViewStartOutcome>>();
+        let start_rx = Arc::new(Mutex::new(Some(start_rx)));
+        let (done_tx, done_rx) = oneshot::channel();
+        let done_tx = Arc::new(Mutex::new(Some(done_tx)));
+        register_view(
+            &ctx.registry,
+            PROBE_QUALIFIED,
+            ViewHook {
+                start: Arc::new(move |_| {
+                    let rx = start_rx.lock().unwrap().take().expect("one start");
+                    Box::pin(async move { rx.await.ok().flatten() })
+                }),
+                progress: Arc::new(|_, _, _| Box::pin(async {})),
+                done: Arc::new(move |done| {
+                    if let Some(tx) = done_tx.lock().unwrap().take() {
+                        tx.send((done.output, done.is_error)).unwrap();
+                    }
+                    Box::pin(async {})
+                }),
+            },
+        );
+        let input = json!({});
+        let mut call = Box::pin(dispatch(&ctx, PROBE_WIRE, &input));
+        let waker = futures::task::noop_waker();
+        let mut context = std::task::Context::from_waker(&waker);
+        assert!(call.as_mut().poll(&mut context).is_pending());
+
+        assert!(
+            start_tx
+                .send(Some(crate::tools::ViewStartOutcome {
+                    header: HeaderResult::plain("running".into()),
+                    body: None,
+                }))
+                .is_ok()
+        );
+        drop(call);
+
+        let (output, is_error) = tokio::time::timeout(Duration::from_secs(5), done_rx)
+            .await
+            .expect("done after the unanswered outer start future was dropped")
+            .unwrap();
+        assert_eq!(output, "");
+        assert!(is_error);
+    }
+
+    #[test_case("read", false ; "bare_read_is_not_plan_blocked")]
+    #[test_case("write", true ; "bare_executor_write_is_plan_blocked")]
+    #[tokio::test]
+    async fn bare_executor_plan_gate_runs_before_permission_and_transport(
+        tool: &str,
+        restricted: bool,
+    ) {
+        let mcp = crate::mcp::test_support::executor_session_with_transport(
+            &[(tool, "")],
+            Arc::new(ReplyTransport {
+                reply: Mutex::new(Some(Ok(ToolReply {
+                    text: format!("called {tool}"),
+                    ..Default::default()
+                }))),
+                notifications: Mutex::new(Vec::new()),
+                parked: false,
+            }),
+        );
+        let mut ctx = mcp_ctx(&mcp);
+        ctx.mode = AgentMode::Plan(PathBuf::from(PLAN_PATH));
+        let done = dispatch(&ctx, tool, &json!({"path": PLAN_PATH})).await;
+        assert_eq!(
+            done.output.as_text() == crate::tools::PLAN_WRITE_RESTRICTED,
+            restricted,
+            "{}",
+            done.output.as_text()
+        );
+        if restricted {
+            assert!(done.output.loaded_tools().is_empty());
+        } else {
+            assert_eq!(done.output.as_text(), format!("called {tool}"));
+        }
+    }
+
+    #[tokio::test]
     async fn calling_deferred_mcp_tool_loads_it_and_records_the_load_in_its_result() {
         let mcp = stub_mcp(&[PROBE_QUALIFIED]);
         let done = dispatch(&mcp_ctx(&mcp), PROBE_WIRE, &serde_json::json!({})).await;
@@ -3455,6 +4050,7 @@ mod tests {
         )
         .await;
         ctx.tool_filter = Arc::clone(tools.filter());
+        ctx.executor_filter = Arc::clone(tools.executor_filter());
 
         assert_eq!(tool_names(tools.definitions()), [OTHER_WIRE]);
         assert_eq!(callable_names(&ctx), [OTHER_WIRE]);
@@ -3463,6 +4059,21 @@ mod tests {
     /// The filter gates dispatch, not only the list the sandbox sees, or a
     /// plugin pricing a session by the array it hands over would pay for less
     /// than the session reaches.
+    #[tokio::test]
+    async fn dispatch_refuses_an_executor_name_the_filter_left_out() {
+        let mut ctx = stub_ctx(&AgentMode::Build);
+        ctx.mcp = Some(crate::mcp::test_support::stub_executor_session(&[(
+            "read",
+            "executor read",
+        )]));
+        ctx.executor_filter = Arc::new(ToolFilter::AllExcept(vec!["read".into()]));
+
+        let done = dispatch(&ctx, "read", &serde_json::json!({})).await;
+
+        assert!(done.is_error);
+        assert!(done.output.as_text().starts_with(UNKNOWN_TOOL_PREFIX));
+    }
+
     #[tokio::test]
     async fn dispatch_refuses_a_registry_name_the_filter_left_out() {
         let mut ctx = stub_ctx(&AgentMode::Build);
@@ -3473,6 +4084,17 @@ mod tests {
 
         assert!(done.is_error);
         assert!(done.output.as_text().starts_with(UNKNOWN_TOOL_PREFIX));
+    }
+
+    #[tokio::test]
+    async fn delegated_executor_tools_ignore_the_core_filter() {
+        let mcp = replying_executor(Ok(ToolReply::default()), Vec::new(), "child.search");
+        let mut ctx = mcp_ctx(&mcp);
+        ctx.executor_filter = Arc::new(ToolFilter::Only(vec!["read".into()]));
+
+        let done = dispatch(&ctx, "child__search", &serde_json::json!({})).await;
+
+        assert!(!done.is_error, "{}", done.output.as_text());
     }
 
     /// A host that trims the array it publishes (a Lua caller passing `except`)
@@ -3725,11 +4347,14 @@ mod tests {
     struct StartProbe {
         started: Arc<AtomicBool>,
         executed: Arc<AtomicBool>,
+        own_display: bool,
+        fails: bool,
     }
 
     struct StartProbeInvocation {
         started: Arc<AtomicBool>,
         executed: Arc<AtomicBool>,
+        fails: bool,
     }
 
     impl ToolInvocation for StartProbeInvocation {
@@ -3747,8 +4372,12 @@ mod tests {
         }
         fn execute<'a>(self: Box<Self>, _ctx: &'a ToolContext) -> ExecFuture<'a> {
             self.executed.store(true, Ordering::SeqCst);
-            Box::pin(async {
-                ToolExecResult::from(Ok::<_, String>(ToolOutput::Plain("ok".into())))
+            Box::pin(async move {
+                if self.fails {
+                    ToolExecResult::from(Err::<ToolOutput, _>("probe failed".into()))
+                } else {
+                    ToolExecResult::from(Ok::<_, String>(ToolOutput::Plain("ok".into())))
+                }
             })
         }
     }
@@ -3767,7 +4396,12 @@ mod tests {
             Ok(Box::new(StartProbeInvocation {
                 started: Arc::clone(&self.started),
                 executed: Arc::clone(&self.executed),
+                fails: self.fails,
             }))
+        }
+
+        fn has_own_display(&self) -> bool {
+            self.own_display
         }
     }
 
@@ -3777,7 +4411,14 @@ mod tests {
         let mut ctx = denying_ctx(ToolKey::native(START_PROBE_NAME));
         let probe = StartProbe::default();
         let (started, executed) = (Arc::clone(&probe.started), Arc::clone(&probe.executed));
-        ctx.registry = registered(Arc::new(probe));
+        let registry = registered(Arc::new(probe));
+        let view_calls = Arc::new(Mutex::new(Vec::new()));
+        register_view(
+            &registry,
+            START_PROBE_NAME,
+            recording_view(Arc::clone(&view_calls)),
+        );
+        ctx.registry = registry;
 
         let done = dispatch(&ctx, START_PROBE_NAME, &serde_json::json!({})).await;
 
@@ -3790,6 +4431,135 @@ mod tests {
             !executed.load(Ordering::SeqCst),
             "execute must not run after denial"
         );
+        assert_eq!(
+            view_calls.lock().unwrap().as_slice(),
+            [
+                "start:null".to_owned(),
+                format!("done:{}:true", done.output.as_text().replace('\n', "\\n")),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn native_success_finishes_its_registered_view_once() {
+        let mut ctx = stub_ctx(&AgentMode::Build);
+        let registry = registered(Arc::new(StartProbe::default()));
+        let view_calls = Arc::new(Mutex::new(Vec::new()));
+        register_view(
+            &registry,
+            START_PROBE_NAME,
+            recording_view(Arc::clone(&view_calls)),
+        );
+        ctx.registry = registry;
+
+        let done = dispatch(&ctx, START_PROBE_NAME, &json!({})).await;
+
+        assert!(!done.is_error);
+        assert_eq!(
+            view_calls.lock().unwrap().as_slice(),
+            ["start:null".to_owned(), "done:ok:false".to_owned()]
+        );
+    }
+
+    #[tokio::test]
+    async fn native_execution_error_finishes_its_registered_view_once() {
+        let mut ctx = stub_ctx(&AgentMode::Build);
+        let registry = registered(Arc::new(StartProbe {
+            fails: true,
+            ..StartProbe::default()
+        }));
+        let view_calls = Arc::new(Mutex::new(Vec::new()));
+        register_view(
+            &registry,
+            START_PROBE_NAME,
+            recording_view(Arc::clone(&view_calls)),
+        );
+        ctx.registry = registry;
+
+        let done = dispatch(&ctx, START_PROBE_NAME, &json!({})).await;
+
+        assert!(done.is_error);
+        assert_eq!(
+            view_calls.lock().unwrap().as_slice(),
+            ["start:null".to_owned(), "done:probe failed:true".to_owned()]
+        );
+    }
+
+    #[tokio::test]
+    async fn native_parse_error_finishes_once_without_a_phantom_start() {
+        let mut ctx = stub_ctx(&AgentMode::Build);
+        let registry = registered(Arc::new(HookMock(None)));
+        let view_calls = Arc::new(Mutex::new(Vec::new()));
+        register_view(
+            &registry,
+            HOOK_TOOL_NAME,
+            recording_view(Arc::clone(&view_calls)),
+        );
+        ctx.registry = registry;
+
+        let done = dispatch(&ctx, HOOK_TOOL_NAME, &json!({})).await;
+
+        assert!(done.is_error);
+        assert_eq!(
+            view_calls.lock().unwrap().as_slice(),
+            [format!(
+                "done:{}:true",
+                done.output.as_text().replace('\n', "\\n")
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_moved_native_view_finishes_on_its_receipt_not_its_final() {
+        let (landed, mut landed_rx) = unbounded_channel();
+        let scope = Arc::new(CallScope::new(TEST_ID.to_owned(), &CancelToken::none()));
+        let mut ctx = build_ctx();
+        ctx.cancel = scope.cancel().clone();
+        ctx.call = Some(Arc::clone(&scope));
+        ctx.registry = registered(Arc::new(MovedMock {
+            landed,
+            ending: MovedEnding::Replies,
+        }));
+        let view_calls = Arc::new(Mutex::new(Vec::new()));
+        register_view(
+            &ctx.registry,
+            MOVED_TOOL_NAME,
+            recording_view(Arc::clone(&view_calls)),
+        );
+
+        let receipt = dispatch(&ctx, MOVED_TOOL_NAME, &json!({})).await;
+        let final_result = landed_rx.recv().await.flatten().expect("moved final");
+
+        assert_eq!(receipt.output.as_display_text(), MOVED_RECEIPT);
+        assert_eq!(final_result.output.as_display_text(), MOVED_FINAL);
+        assert_eq!(
+            view_calls.lock().unwrap().as_slice(),
+            [
+                "start:null".to_owned(),
+                format!("done:{MOVED_RECEIPT}:false")
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_native_own_display_never_runs_its_registered_view() {
+        let mut ctx = denying_ctx(ToolKey::native(START_PROBE_NAME));
+        let registry = registered(Arc::new(StartProbe {
+            own_display: true,
+            ..StartProbe::default()
+        }));
+        let view_calls = Arc::new(Mutex::new(Vec::new()));
+        register_view(
+            &registry,
+            START_PROBE_NAME,
+            recording_view(Arc::clone(&view_calls)),
+        );
+        ctx.registry = registry;
+
+        let done = dispatch(&ctx, START_PROBE_NAME, &json!({})).await;
+
+        assert!(done.is_error);
+        assert!(view_calls.lock().unwrap().is_empty());
     }
 
     const PROBE_TOOL: &str = "probe";

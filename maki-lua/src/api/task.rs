@@ -32,6 +32,9 @@ async fn roundtrip(
     tx: Option<UnboundedSender<UiAction>>,
     req: TaskRequest,
 ) -> LuaResult<Pair<Value>> {
+    if let Some(error) = crate::role::current(&lua).executor_gate("maki.task") {
+        return Err(error);
+    }
     ui_json_roundtrip(&lua, tx.as_ref(), |reply_tx| UiAction::Task {
         req,
         reply_tx,

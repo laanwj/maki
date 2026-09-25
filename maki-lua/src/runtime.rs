@@ -12,18 +12,19 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::mpsc::sync_channel;
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use maki_agent::cancel::{CancelMap, CancelSlot, CancelToken};
+use maki_agent::mcp::push::ModuleSources;
 use maki_agent::permissions::{LayerAnswer, LayerVerdict, PluginRuleStore};
 use maki_agent::prompt::{PromptId, ResolvedPrompts, Slot, SlotEntry};
 use maki_agent::tools::hook::Verdict;
 use maki_agent::tools::schema::{ParamSchema, validate};
 use maki_agent::tools::{
     HeaderResult, MovedCall, PermissionScopes, RegistryError, Tool, ToolLive, ToolRegistry,
-    ToolSource,
+    ToolSource, ViewInstance, ViewRegistration,
 };
 use maki_agent::{
     AgentSeed, BufferSnapshot, CallScope, Cutter, SessionEndReason, SessionMailbox, SharedBuf,
@@ -59,6 +60,7 @@ use crate::api::card::owed_paints;
 use crate::api::fs::publish_walks;
 use crate::api::keymap::KeymapReader;
 use crate::api::keymap::{KeybindTicket, KeymapStore, KeymapWriter, release_cursor, release_mode};
+use crate::api::mcp::ExecutorRoute;
 use crate::api::options::{PluginOptionSpecs, PluginOpts, collect_plugin_options};
 use crate::api::plan::{
     PlanRowHandlers, RowHandler, RowOwners, clear_plugin_rows, clear_session_rows,
@@ -69,7 +71,8 @@ use crate::api::slot::{
     PLAN_FORM_SLOT, SlotLayer, SlotStore, layer_plugins, run_host_chain, run_host_chain_with,
 };
 use crate::api::tool::{
-    DeclaredReach, LuaTool, PendingRules, PendingTool, PendingTools, ToolCallReply, resolve_rules,
+    DeclaredReach, LuaTool, PendingRegistrations, PendingTool, PendingTools, ToolCallReply,
+    resolve_rules, view_hook,
 };
 use crate::api::ui::buf::{BufHandle, BufferStore};
 use crate::api::ui::marks::{InputRuleStore, InputRulesReader};
@@ -318,6 +321,7 @@ fn load_user_source<'a>(lua: &'a Lua, name: &str, source: &'a str) -> Chunk<'a> 
 /// boring default, by every other caller.
 pub struct LoadContext {
     pub plugin_dir: Option<PathBuf>,
+    pub pushed_modules: Option<Arc<ModuleSources>>,
     pub permissions: PluginPermissions,
     /// The slugs this load may register: the manifest's `providers` list
     /// intersected with the user's approval. Everything but a package loads
@@ -345,6 +349,7 @@ impl LoadContext {
     pub fn plain(plugin_dir: Option<PathBuf>, permissions: PluginPermissions) -> Self {
         Self {
             plugin_dir,
+            pushed_modules: None,
             permissions,
             granted_providers: Arc::from(Vec::new()),
             opts: PluginOpts::default(),
@@ -360,6 +365,7 @@ impl LoadContext {
     pub fn config(plugin_dir: Option<PathBuf>, permissions: PluginPermissions) -> Self {
         Self {
             plugin_dir,
+            pushed_modules: None,
             permissions,
             granted_providers: Arc::from(Vec::new()),
             opts: PluginOpts::default(),
@@ -416,6 +422,127 @@ pub(crate) struct HookRun {
 }
 
 /// One call that would have prompted, for the `permission.prompt` chain.
+/// URI → callback registered by `maki.mcp.register_resource`.
+/// Registered view callbacks and the state/body ownership of each live call.
+#[derive(Default)]
+pub(crate) struct ToolViewStore {
+    pub(crate) fns: HashMap<Arc<str>, Arc<ViewFns>>,
+    pub(crate) active: HashMap<ViewInstance, ActiveView>,
+}
+
+pub(crate) struct PendingView {
+    pub(crate) tool: Arc<str>,
+    pub(crate) fns: ViewFns,
+}
+
+pub(crate) type PendingViews = Arc<Mutex<Vec<PendingView>>>;
+
+pub(crate) struct ViewFns {
+    pub(crate) plugin: Arc<str>,
+    pub(crate) registration: ViewRegistration,
+    pub(crate) start: Option<RegistryKey>,
+    pub(crate) progress: Option<RegistryKey>,
+    pub(crate) done: Option<RegistryKey>,
+}
+
+#[cfg(test)]
+impl ViewFns {
+    fn key_ids(&self) -> Vec<i32> {
+        [&self.start, &self.progress, &self.done]
+            .into_iter()
+            .flatten()
+            .map(RegistryKey::id)
+            .collect()
+    }
+}
+
+struct ViewActivity {
+    progress: Mutex<usize>,
+    drained: Notify,
+}
+
+impl ViewActivity {
+    fn new() -> Self {
+        Self {
+            progress: Mutex::new(0),
+            drained: Notify::new(),
+        }
+    }
+
+    fn progress_started(self: &Arc<Self>) -> ViewActivityGuard {
+        *self.progress.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        ViewActivityGuard {
+            activity: Arc::clone(self),
+        }
+    }
+
+    async fn drain_progress(&self) {
+        loop {
+            let drained = self.drained.notified();
+            if *self.progress.lock().unwrap_or_else(PoisonError::into_inner) == 0 {
+                return;
+            }
+            drained.await;
+        }
+    }
+}
+
+struct ViewActivityGuard {
+    activity: Arc<ViewActivity>,
+}
+
+impl Drop for ViewActivityGuard {
+    fn drop(&mut self) {
+        let mut progress = self
+            .activity
+            .progress
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *progress -= 1;
+        let empty = *progress == 0;
+        drop(progress);
+        if empty {
+            self.activity.drained.notify_waiters();
+        }
+    }
+}
+
+pub(crate) struct ActiveView {
+    pub(crate) fns: Arc<ViewFns>,
+    pub(crate) state: Option<RegistryKey>,
+    pub(crate) handle: TaskHandle,
+    pub(crate) claim: Arc<BufsClaim>,
+    activity: Arc<ViewActivity>,
+}
+
+pub(crate) struct RequestTx(pub(crate) UnboundedSender<Request>);
+
+#[derive(Default)]
+pub(crate) struct ResourceStore {
+    pub(crate) providers: HashMap<String, RegisteredResource>,
+}
+
+pub(crate) struct RegisteredResource {
+    pub(crate) plugin: Arc<str>,
+    pub(crate) read: RegistryKey,
+}
+
+impl ResourceStore {
+    fn clear_plugin(&mut self, lua: &Lua, plugin: &str) {
+        let owned: Vec<String> = self
+            .providers
+            .iter()
+            .filter(|(_, resource)| &*resource.plugin == plugin)
+            .map(|(uri, _)| uri.clone())
+            .collect();
+        for uri in owned {
+            if let Some(resource) = self.providers.remove(&uri) {
+                let _ = lua.remove_registry_value(resource.read);
+            }
+        }
+    }
+}
+
 pub(crate) struct PromptRun {
     pub cost: LayerCost<'static>,
     pub cancel: CancelToken,
@@ -531,6 +658,33 @@ pub enum Request {
         input: Value,
         reply: oneshot::Sender<HeaderResult>,
     },
+    ViewStart {
+        tool: Arc<str>,
+        registration: ViewRegistration,
+        instance: ViewInstance,
+        call_id: Arc<str>,
+        input: Value,
+        ctx: Box<LuaCtx>,
+        reply: oneshot::Sender<Option<ViewStartReply>>,
+    },
+    ViewProgress {
+        instance: ViewInstance,
+        payload: Value,
+        reply: oneshot::Sender<()>,
+    },
+    ViewDone {
+        instance: ViewInstance,
+        call_id: Arc<str>,
+        input: Value,
+        output: String,
+        is_error: bool,
+        reply: oneshot::Sender<()>,
+    },
+    #[cfg(test)]
+    ViewKeys {
+        tool: Arc<str>,
+        reply: SyncSender<Vec<i32>>,
+    },
     ComputePermissionScopes {
         plugin: Arc<str>,
         tool: Arc<str>,
@@ -574,6 +728,14 @@ pub enum Request {
     },
     CollectPluginOptions {
         reply: SyncSender<PluginOptionSpecs>,
+    },
+    ListResources {
+        reply: SyncSender<Vec<String>>,
+    },
+    ReadResource {
+        uri: String,
+        cancel: CancelToken,
+        reply: oneshot::Sender<Result<Option<String>, String>>,
     },
     /// Packages `init.lua` declared. Read after the init files have run, since
     /// that is when the declared set is complete.
@@ -759,6 +921,11 @@ impl RestoreReply {
 pub struct LiveCtx {
     pub event_tx: maki_agent::EventSender,
     pub tool_use_id: String,
+}
+
+pub struct ViewStartReply {
+    pub header: Option<HeaderResult>,
+    pub body: Option<Arc<SharedBuf>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1689,15 +1856,15 @@ fn sandbox_escape(modname: &str) -> mlua::Error {
 /// config file's `lua/` is the user's own tree and is searched as given; a
 /// package is downloaded, and git carries symlinks, so a package root is
 /// `sandboxed` and every hit under it must still resolve inside `dir`.
-struct RequireRoot {
-    dir: PathBuf,
-    sandboxed: bool,
+enum RequireRoot {
+    Filesystem { dir: PathBuf, sandboxed: bool },
+    Pushed(Arc<ModuleSources>),
 }
 
 impl RequireRoot {
     /// A directory the user controls, such as the one holding their `init.lua`.
     fn trusted(dir: PathBuf) -> Self {
-        Self {
+        Self::Filesystem {
             dir: dir.canonicalize().unwrap_or(dir),
             sandboxed: false,
         }
@@ -1723,7 +1890,7 @@ impl RequireRoot {
             );
             return None;
         }
-        Some(Self {
+        Some(Self::Filesystem {
             dir,
             sandboxed: true,
         })
@@ -1883,7 +2050,19 @@ impl ModuleLoader {
         let Some(root) = self.require_root.as_ref() else {
             return Ok(None);
         };
-        let dir = &root.dir;
+        if let RequireRoot::Pushed(modules) = root {
+            let relative = Path::new(rel_path);
+            if !relative
+                .components()
+                .all(|component| matches!(component, std::path::Component::Normal(_)))
+            {
+                return Err(sandbox_escape(modname));
+            }
+            return Ok(modules.get(rel_path).cloned());
+        }
+        let RequireRoot::Filesystem { dir, sandboxed } = root else {
+            unreachable!()
+        };
         let normalized = dir
             .join(rel_path)
             .components()
@@ -1912,7 +2091,7 @@ impl ModuleLoader {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(module_io_error(modname, &normalized, &e)),
         };
-        if root.sandboxed && !resolved.starts_with(dir) {
+        if *sandboxed && !resolved.starts_with(dir) {
             return Err(sandbox_escape(modname));
         }
         match std::fs::read_to_string(&resolved) {
@@ -3706,7 +3885,8 @@ fn spawn_async_task(lua: &Lua, gate: &Rc<InflightGate>, task: PendingAsyncTask) 
             tracing::debug!(error = %e, tool_id, "async.run: task failed");
         }
 
-        if let Some(ref live) = task.live_ctx
+        if !crate::role::current(&lua).is_executor()
+            && let Some(ref live) = task.live_ctx
             && let Some(buf) = task.owner.as_ref().and_then(|c| c.root_buf())
         {
             send_render_event(
@@ -3882,6 +4062,7 @@ impl LuaRuntime {
         jit: bool,
         plugin_rules: Arc<PluginRuleStore>,
         layered: Arc<LayeredTools>,
+        role: crate::role::HostRole,
     ) -> Result<Self, PluginError> {
         let lua = Lua::new();
         let jit = jit && unsafe { ffi::luau_codegen_supported() != 0 };
@@ -3920,7 +4101,11 @@ impl LuaRuntime {
         lua.set_app_data(HostUi(ui_action_tx.clone()));
         lua.set_app_data(command_writer);
         lua.set_app_data(PromptHintCallbacks::default());
+        lua.set_app_data(ToolViewStore::default());
+        lua.set_app_data(RequestTx(tx.clone()));
         lua.set_app_data(PluginOptionSpecs::default());
+        lua.set_app_data(ResourceStore::default());
+        lua.set_app_data(role);
         lua.set_app_data(crate::api::pack::PackDeclarations::default());
         lua.set_app_data(AutocmdStore::default());
         lua.set_app_data(SlotStore::new(Arc::clone(&layered)));
@@ -4016,6 +4201,10 @@ impl LuaRuntime {
 
     fn drop_plugin_keys(&mut self, name: &str) -> Option<Arc<maki_pack::lock::Lock>> {
         self.warm_tools.borrow_mut().clear();
+        self.registry.clear_plugin_views(name);
+        if let Some(mut store) = self.lua.app_data_mut::<ToolViewStore>() {
+            store.fns.retain(|_, fns| fns.plugin.as_ref() != name);
+        }
         with_jobs(&self.lua, |store| {
             store.kill_owner(&self.lua, &JobOwner::Plugin(Arc::from(name)));
             store.detach_plugin_callbacks(&self.lua, name);
@@ -4284,6 +4473,7 @@ impl LuaRuntime {
     ) -> LoadResult {
         let LoadContext {
             plugin_dir,
+            pushed_modules,
             permissions,
             granted_providers,
             opts,
@@ -4303,19 +4493,23 @@ impl LuaRuntime {
         );
         self.discard_pending(stale);
 
-        // Scoped to this load so a failed load simply drops its rules; only a
-        // successful load commits them to the store.
-        let pending_rules: PendingRules = Arc::default();
+        // A failed load drops its rules and views; only a successful load
+        // commits them to their stores.
+        let registrations = PendingRegistrations {
+            tools: Arc::clone(&self.pending),
+            ..Default::default()
+        };
         let pack_ops_checkpoint = with_packs(&self.lua, |packs| packs.pending.len());
 
-        let require_root = plugin_dir.as_ref().and_then(|dir| match config {
-            Some(_) => Some(RequireRoot::trusted(dir.join("lua"))),
-            None => RequireRoot::sandboxed(dir),
+        let require_root = pushed_modules.map(RequireRoot::Pushed).or_else(|| {
+            plugin_dir.as_ref().and_then(|dir| match config {
+                Some(_) => Some(RequireRoot::trusted(dir.join("lua"))),
+                None => RequireRoot::sandboxed(dir),
+            })
         });
         let maki = create_maki_global(
             &self.lua,
-            Arc::clone(&self.pending),
-            Arc::clone(&pending_rules),
+            registrations.clone(),
             Owner {
                 name: Arc::clone(&name),
                 authority,
@@ -4438,10 +4632,39 @@ impl LuaRuntime {
             });
         }
 
+        let views = std::mem::take(
+            &mut *registrations
+                .views
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        let mut store = self
+            .lua
+            .app_data_mut::<ToolViewStore>()
+            .expect("ToolViewStore is initialized");
+        for view in views {
+            let registration = view.fns.registration;
+            let previous = store.fns.insert(Arc::clone(&view.tool), Arc::new(view.fns));
+            self.registry.set_view(
+                &view.tool,
+                store.fns[&view.tool].plugin.clone(),
+                registration,
+                view_hook(Arc::clone(&view.tool), registration, self.tx.clone()),
+            );
+            if let Some(previous) = previous {
+                self.registry.remove_view(&view.tool, previous.registration);
+            }
+        }
+        drop(store);
+
         // After `replace_plugin`, so a rule may name a tool this very load
         // registered.
-        let declared =
-            std::mem::take(&mut *pending_rules.lock().unwrap_or_else(|e| e.into_inner()));
+        let declared = std::mem::take(
+            &mut *registrations
+                .rules
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
         let rules = resolve_rules(&self.registry, &name, &permissions, declared);
 
         let keys: HashMap<Arc<str>, ToolKeys> = pending
@@ -4516,6 +4739,9 @@ impl LuaRuntime {
             envs.0.remove(plugin);
         }
         crate::api::fs::clear_plugin_files(plugin);
+        if let Some(mut store) = self.lua.app_data_mut::<ResourceStore>() {
+            store.clear_plugin(&self.lua, plugin);
+        }
         crate::api::net::close_plugin_conns(plugin);
         let revision_guard = self.drop_plugin_keys(plugin);
         with_packs(&self.lua, |packs| packs.active.remove(plugin));
@@ -4824,34 +5050,40 @@ async fn compute_header(
 
     let result = run_detached(lua, func.call_async::<LuaValue>(input_lua)).await;
 
+    header_result_from_lua(tool, result)
+}
+
+fn header_result_from_lua(tool: &str, result: mlua::Result<LuaValue>) -> HeaderResult {
     match result {
         Ok(LuaValue::String(s)) => match s.to_str() {
             Ok(s) => HeaderResult::plain(s.to_owned()),
             Err(_) => HeaderResult::plain(tool.to_string()),
         },
         Ok(LuaValue::UserData(ud)) => match ud.borrow::<BufHandle>() {
-            Ok(h) => HeaderResult::Styled(h.buf.take()),
+            Ok(handle) => HeaderResult::Styled(handle.buf.take()),
             Err(_) => HeaderResult::plain(tool.to_string()),
         },
         Ok(_) => HeaderResult::plain(tool.to_string()),
-        Err(e) => {
-            tracing::warn!(plugin, tool, error = %e, "header fn call failed");
+        Err(error) => {
+            tracing::warn!(tool, %error, "preview render failed");
             HeaderResult::plain(tool.to_string())
         }
     }
 }
 
 async fn restore_item(lua: &Lua, plugins: &PluginMap, item: RestoreItem) -> Option<RestoreReply> {
-    let (func, plugin_name, schema) = {
+    let found = {
         let plugins = plugins.borrow();
-        let (pname, tk) = plugins.iter().find_map(|(pname, owner)| {
-            owner
-                .tools
-                .get(&*item.tool)
-                .map(|keys| (pname.clone(), keys))
-        })?;
-        let key = tk.restore.as_ref()?;
-        (lua.registry_value::<Function>(key).ok()?, pname, tk.schema)
+        plugins.iter().find_map(|(plugin, owner)| {
+            let keys = owner.tools.get(&*item.tool)?;
+            let key = keys.restore.as_ref()?;
+            lua.registry_value::<Function>(key)
+                .ok()
+                .map(|func| (func, plugin.clone(), keys.schema))
+        })
+    };
+    let Some((func, plugin_name, schema)) = found else {
+        return restore_view(lua, &item).await;
     };
     // The stored call keeps the shorthand the model sent, like an alias or a
     // single item without its list. Validating gives Lua the same shape the
@@ -4899,22 +5131,7 @@ async fn restore_item(lua: &Lua, plugins: &PluginMap, item: RestoreItem) -> Opti
             lock_cell(scope.handle()).root_buf = Some(buf);
         }
 
-        if !item.clicks.is_empty()
-            && let Some(root) = resolve_root_buf(scope.handle())
-            && let Some(func) = crate::api::ui::buf::click_fn(&root)
-        {
-            for &row in &item.clicks {
-                let Ok(data) = lua.create_table() else {
-                    break;
-                };
-                let _ = data.set("row", row);
-                if let Err(e) = scope.scope_future(func.call_async::<()>(data)).await {
-                    tracing::warn!(tool = &*item.tool, error = %e, "click replay failed");
-                    break;
-                }
-                run_inline_tasks(lua, &scope).await;
-            }
-        }
+        replay_clicks(lua, &scope, &item.clicks, &item.tool).await;
 
         drop(scope);
 
@@ -4931,6 +5148,95 @@ async fn restore_item(lua: &Lua, plugins: &PluginMap, item: RestoreItem) -> Opti
     until_abandoned(render, &handle)
         .await
         .inspect_err(|reason| tracing::warn!(tool = &*tool, reason, "restore item abandoned"))
+        .ok()
+        .flatten()
+}
+
+async fn replay_clicks(lua: &Lua, scope: &TaskScope, clicks: &[usize], tool: &str) {
+    let Some(root) = resolve_root_buf(scope.handle()) else {
+        return;
+    };
+    let Some(func) = crate::api::ui::buf::click_fn(&root) else {
+        return;
+    };
+    for &row in clicks {
+        let Ok(data) = lua.create_table() else {
+            break;
+        };
+        let _ = data.set("row", row);
+        if let Err(error) = scope.scope_future(func.call_async::<()>(data)).await {
+            tracing::warn!(tool, %error, "click replay failed");
+            break;
+        }
+        run_inline_tasks(lua, scope).await;
+    }
+}
+
+/// A routed tool has no native restore callback: its registered view replays
+/// both start and done, then captures the same root buf and click history.
+async fn restore_view(lua: &Lua, item: &RestoreItem) -> Option<RestoreReply> {
+    let (start_fn, done_fn) = {
+        let store = lua.app_data_ref::<ToolViewStore>()?;
+        let fns = store.fns.get(&*item.tool)?;
+        let resolve = |key: &RegistryKey| lua.registry_value::<Function>(key).ok();
+        (
+            fns.start.as_ref().and_then(resolve)?,
+            fns.done.as_ref().and_then(resolve)?,
+        )
+    };
+    let mut cell = TaskCell::new(
+        CancelToken::none(),
+        Some(Instant::now() + RESTORE_ITEM_TIMEOUT),
+        None,
+    );
+    cell.lane = Lane::Background;
+    let scope = TaskScope::new(lua, cell);
+    lock_cell(scope.handle()).inline_spawn = Some(Vec::new());
+    let handle = Arc::clone(scope.handle());
+    let tool = Arc::clone(&item.tool);
+    let run = async {
+        let input_lua = json_to_lua(lua, &item.input).ok()?;
+        let ctx = lua
+            .create_userdata(LuaCtx::restore_view(RestoreCtx {
+                tool_output_lines: item.tool_output_lines,
+                state: item.state.clone(),
+                session_id: item.session_id.clone(),
+                task_id: item.task_id.clone(),
+                reason: item.reason,
+            }))
+            .ok()?;
+        let returns = start_fn
+            .call_async::<MultiValue>((input_lua.clone(), ctx))
+            .await
+            .ok()?;
+        let mut returns = returns.into_iter();
+        let state = returns.next().unwrap_or(LuaValue::Nil);
+        let header = match returns.next() {
+            None | Some(LuaValue::Nil) => None,
+            Some(value) => header_result_from_lua(&item.tool, Ok(value)).snapshot(),
+        };
+        let output = lua.create_string(&item.output).ok()?;
+        done_fn
+            .call_async::<()>((state, input_lua, output, item.is_error))
+            .await
+            .ok()?;
+        Some(header)
+    };
+    let render = async {
+        let restored = scope.scope_future(run).await;
+        if restored.is_none() {
+            tracing::warn!(tool = &*item.tool, "view restore failed");
+        }
+        let header = restored.flatten();
+        run_inline_tasks(lua, &scope).await;
+        replay_clicks(lua, &scope, &item.clicks, &item.tool).await;
+        let body = resolve_root_buf(scope.handle()).map(|buf| buf.take());
+        drop(scope);
+        Some(RestoreReply { body, header })
+    };
+    until_abandoned(render, &handle)
+        .await
+        .inspect_err(|reason| tracing::warn!(tool = &*tool, reason, "view restore abandoned"))
         .ok()
         .flatten()
 }
@@ -5153,6 +5459,34 @@ fn timeout_reply(handle: &TaskHandle, plugin: &str, tool: &str) -> ToolCallReply
     let mut reply = ToolCallReply::err(format!("tool {qualified} timed out after {secs}s"));
     reply.live_buf = live_buf;
     reply
+}
+
+async fn run_read_resource(
+    lua: &Lua,
+    func: Function,
+    uri: String,
+    cancel: CancelToken,
+) -> Result<Option<String>, String> {
+    let result = run_abandonable(lua, cancel, None, async {
+        func.call_async::<MultiValue>(uri).await
+    })
+    .await
+    .map_err(str::to_owned)?;
+    match result {
+        Ok(values) => {
+            let mut values = values.into_iter();
+            let value = values.next().unwrap_or(LuaValue::Nil);
+            if let LuaValue::String(error) = values.next().unwrap_or(LuaValue::Nil) {
+                return Err(error.to_string_lossy());
+            }
+            match value {
+                LuaValue::String(text) => Ok(Some(text.to_string_lossy())),
+                LuaValue::Nil => Err("resource read returned nil without an error".into()),
+                _ => Err("resource read must return a string".into()),
+            }
+        }
+        Err(error) => Err(strip_traceback(&error)),
+    }
 }
 
 fn run_describe(
@@ -5637,6 +5971,87 @@ fn prompt_answer(table: &Table) -> mlua::Result<LayerVerdict> {
 
 /// Sends no `ToolSnapshot` on completion: the preview buf must stay live so
 /// the UI keeps polling it until the handler's own `LiveToolBuf` takes over.
+async fn run_view_start(
+    lua: &Lua,
+    func: Function,
+    tool: &str,
+    input: Value,
+    ctx: Box<LuaCtx>,
+) -> (
+    Option<RegistryKey>,
+    Option<HeaderResult>,
+    TaskHandle,
+    Arc<BufsClaim>,
+) {
+    let mut cell = TaskCell::new(ctx.cancel.clone(), None, None);
+    cell.lineage.session = ctx.session();
+    let scope = TaskScope::new(lua, cell);
+    let handle = Arc::clone(scope.handle());
+    let claim = scope.bufs_claim();
+    let run = async {
+        let input_lua = json_to_lua(lua, &input)?;
+        let ctx_ud = lua.create_userdata(*ctx)?;
+        let returns = func.call_async::<MultiValue>((input_lua, ctx_ud)).await?;
+        let state = match returns.front() {
+            None | Some(LuaValue::Nil) => None,
+            Some(value) => lua.create_registry_value(value.clone()).ok(),
+        };
+        let header = match returns.get(1) {
+            None | Some(LuaValue::Nil) => None,
+            Some(value) => Some(header_result_from_lua(tool, Ok(value.clone()))),
+        };
+        Ok::<_, mlua::Error>((state, header))
+    };
+    let (state, header) = match scope.scope_future(run).await {
+        Ok(out) => out,
+        Err(error) => {
+            tracing::warn!(tool, %error, "view start failed");
+            (None, None)
+        }
+    };
+    // The reply carries the root buf; dispatch publishes it after ToolStart.
+    (state, header, handle, claim)
+}
+
+async fn run_view_progress(
+    lua: &Lua,
+    handle: &TaskHandle,
+    _claim: Arc<BufsClaim>,
+    func: Function,
+    state: Option<LuaValue>,
+    payload: Value,
+) {
+    let run = async {
+        let state = state.unwrap_or(LuaValue::Nil);
+        let payload = json_to_lua(lua, &payload)?;
+        func.call_async::<()>((state, payload)).await
+    };
+    if let Err(error) = ScopedFuture::new(lua.clone(), Arc::clone(handle), run).await {
+        tracing::warn!(%error, "view progress failed");
+    }
+}
+
+async fn run_view_done(
+    lua: &Lua,
+    handle: &TaskHandle,
+    func: Function,
+    state: Option<LuaValue>,
+    input: Value,
+    output: String,
+    is_error: bool,
+) {
+    let run = async {
+        let state = state.unwrap_or(LuaValue::Nil);
+        let input = json_to_lua(lua, &input)?;
+        let output = lua.create_string(&output)?;
+        func.call_async::<()>((state, input, LuaValue::String(output), is_error))
+            .await
+    };
+    if let Err(error) = ScopedFuture::new(lua.clone(), Arc::clone(handle), run).await {
+        tracing::warn!(%error, "view done failed");
+    }
+}
+
 async fn run_tool_start(
     lua: &Lua,
     func: Function,
@@ -5844,6 +6259,7 @@ pub(crate) struct LuaThread {
     /// Shared with the runtime too: Esc on a plugin task closes its session
     /// from the event loop, with no Lua-thread hop.
     pub background: BackgroundTasks,
+    pub executor_route: ExecutorRoute,
     pub join: Option<JoinHandle<()>>,
     pub shutdown: Arc<AtomicBool>,
     pub command_reader: LuaCommandReader,
@@ -5865,6 +6281,7 @@ pub fn spawn(
     interaction: Interaction,
     jit: bool,
     plugin_rules: Arc<PluginRuleStore>,
+    role: crate::role::HostRole,
 ) -> Result<LuaThread, PluginError> {
     let (tx, mut rx) = unbounded_channel::<Request>();
     let (prio_tx, mut prio_rx) = unbounded_channel::<Request>();
@@ -5888,6 +6305,8 @@ pub fn spawn(
     let key_lint_thread = key_lint.clone();
     let background = BackgroundTasks::default();
     let background_thread = background.clone();
+    let executor_route = ExecutorRoute::default();
+    let executor_route_thread = executor_route.clone();
     // The file index outlives any one plugin host, so the walks a host
     // rebuilt by `/reload` is waiting on are the ones the old host started.
     publish_walks(EventHandle::from_tx(tx.clone()));
@@ -5904,17 +6323,19 @@ pub fn spawn(
                 registry,
                 tx_clone,
                 shutdown_thread,
-                (interaction == Interaction::Tty).then_some(ui_action_tx),
+                (interaction == Interaction::Tty || role.is_executor()).then_some(ui_action_tx),
                 command_writer,
                 keymap_writer,
                 hint_writer,
                 jit,
                 plugin_rules,
                 layered_thread,
+                role,
             ) {
                 Ok(r) => {
                     r.lua.set_app_data(key_lint_thread);
                     r.lua.set_app_data(background_thread);
+                    r.lua.set_app_data(executor_route_thread);
                     r.lua.set_app_data(input_rule_store);
                     r.lua.set_app_data(ui_waker_thread);
                     let _ = init_tx.send(Ok(()));
@@ -6097,6 +6518,7 @@ pub fn spawn(
                             let g = Rc::clone(&gate);
                             let cancel = ctx.cancel.clone();
                             let call = ctx.agent().and_then(|agent| agent.call.clone());
+                            let executor_role = crate::role::current(&rt.lua).is_executor();
                             spawn_local(async move {
                                 let _hold = nested.then(|| DrainHold::under(&g, call));
                                 let slot = if nested {
@@ -6112,7 +6534,7 @@ pub fn spawn(
                                 };
                                 let live_id = live.as_ref().map(|l| l.tool_use_id.clone());
                                 let answer = Rc::new(CallAnswer::new(reply, slot));
-                                let res = covered(
+                                let mut res = covered(
                                     None,
                                     run_tool_call(
                                         lua.clone(),
@@ -6130,6 +6552,9 @@ pub fn spawn(
                                     ),
                                 )
                                 .await;
+                                if executor_role {
+                                    res.strip_display();
+                                }
                                 answer.finish(&lua, live_id.as_deref(), res);
                             });
                         }
@@ -6232,9 +6657,233 @@ pub fn spawn(
                             input,
                             reply,
                         } => {
+                            if crate::role::current(&rt.lua).is_executor() {
+                                let _ = reply.send(HeaderResult::plain(tool.to_string()));
+                                continue;
+                            }
                             let res =
                                 compute_header(&rt.lua, &rt.plugins, &plugin, &tool, input).await;
                             let _ = reply.send(res);
+                        }
+                        #[cfg(test)]
+                        Request::ViewKeys { tool, reply } => {
+                            let keys = rt
+                                .lua
+                                .app_data_ref::<ToolViewStore>()
+                                .and_then(|store| store.fns.get(&tool).map(|fns| fns.key_ids()))
+                                .unwrap_or_default();
+                            let _ = reply.send(keys);
+                        }
+                        Request::ViewStart {
+                            tool,
+                            registration,
+                            instance,
+                            call_id,
+                            input,
+                            ctx,
+                            reply,
+                        } => {
+                            let found = rt.lua.app_data_ref::<ToolViewStore>().and_then(|store| {
+                                let fns = store.fns.get(&tool)?;
+                                if fns.registration != registration {
+                                    return None;
+                                }
+                                let func = rt
+                                    .lua
+                                    .registry_value::<Function>(fns.start.as_ref()?)
+                                    .ok()?;
+                                Some((func, Arc::clone(fns)))
+                            });
+                            let Some((func, fns)) = found else {
+                                let _ = reply.send(None);
+                                continue;
+                            };
+                            let lua = rt.lua.clone();
+                            let live_tasks = Rc::clone(&rt.live_tasks);
+                            let gate = Rc::clone(&gate);
+                            spawn_local(async move {
+                                let slot = Some(gate.acquire().await);
+                                let task_input = input.clone();
+                                let (state, header, handle, claim) = covered(
+                                    slot,
+                                    run_view_start(&lua, func, &tool, input, ctx),
+                                )
+                                .await;
+                                let (answer_tx, _) = oneshot::channel::<ToolCallReply>();
+                                let task = Rc::new(LiveTask {
+                                    id: call_id.to_string(),
+                                    handle: Arc::clone(&handle),
+                                    plugin: Arc::from(UNKNOWN_PLUGIN),
+                                    tool: Arc::clone(&tool),
+                                    input: task_input.clone(),
+                                    chat: None,
+                                    mailbox: None,
+                                    subagent: false,
+                                    answer: Rc::new(CallAnswer::new(answer_tx, None)),
+                                    move_lock: AsyncMutex::new(()),
+                                });
+                                live_tasks.borrow_mut().insert(task.id.clone(), task);
+                                let body = lock_cell(&handle).root_buf.clone();
+                                if let Some(mut store) = lua.app_data_mut::<ToolViewStore>() {
+                                    store.active.insert(
+                                        instance,
+                                        ActiveView {
+                                            fns,
+                                            state,
+                                            handle,
+                                            claim,
+                                            activity: Arc::new(ViewActivity::new()),
+                                        },
+                                    );
+                                }
+                                if reply.send(Some(ViewStartReply { header, body })).is_err() {
+                                    // The caller dropped its start future. A
+                                    // queued ViewDone may already have missed
+                                    // the just-inserted active entry, so this
+                                    // task supplies one cleanup barrier too.
+                                    let (done_tx, done_rx) = oneshot::channel();
+                                    if let Some(tx) = lua.app_data_ref::<RequestTx>() {
+                                        let _ = tx.0.send(Request::ViewDone {
+                                            instance,
+                                            call_id,
+                                            input: task_input,
+                                            output: String::new(),
+                                            is_error: true,
+                                            reply: done_tx,
+                                        });
+                                    }
+                                    let _ = done_rx.await;
+                                }
+                            });
+                        }
+                        Request::ViewProgress {
+                            instance,
+                            payload,
+                            reply,
+                        } => {
+                            let found = rt.lua.app_data_ref::<ToolViewStore>().and_then(|store| {
+                                let active = store.active.get(&instance)?;
+                                let fns = &active.fns;
+                                let func = fns
+                                    .progress
+                                    .as_ref()
+                                    .and_then(|key| rt.lua.registry_value::<Function>(key).ok());
+                                let state = active
+                                    .state
+                                    .as_ref()
+                                    .and_then(|key| rt.lua.registry_value::<LuaValue>(key).ok());
+                                func.map(|func| {
+                                    let activity = active.activity.progress_started();
+                                    (
+                                        func,
+                                        state,
+                                        Arc::clone(&active.handle),
+                                        Arc::clone(&active.claim),
+                                        activity,
+                                    )
+                                })
+                            });
+                            if let Some((func, state, handle, claim, activity)) = found {
+                                let lua = rt.lua.clone();
+                                let gate = Rc::clone(&gate);
+                                spawn_local(async move {
+                                    let slot = Some(gate.acquire().await);
+                                    covered(
+                                        slot,
+                                        run_view_progress(
+                                            &lua, &handle, claim, func, state, payload,
+                                        ),
+                                    )
+                                    .await;
+                                    drop(activity);
+                                    let _ = reply.send(());
+                                });
+                            } else {
+                                let _ = reply.send(());
+                            }
+                        }
+                        Request::ViewDone {
+                            instance,
+                            call_id,
+                            input,
+                            output,
+                            is_error,
+                            reply,
+                        } => {
+                            let found = rt.lua.app_data_mut::<ToolViewStore>().and_then(|mut store| {
+                                let active = store.active.remove(&instance)?;
+                                let func = active
+                                    .fns
+                                    .done
+                                    .as_ref()
+                                    .and_then(|key| rt.lua.registry_value::<Function>(key).ok());
+                                let state = active
+                                    .state
+                                    .as_ref()
+                                    .and_then(|key| rt.lua.registry_value::<LuaValue>(key).ok());
+                                if let Some(key) = active.state {
+                                    rt.lua.remove_registry_value(key).ok();
+                                }
+                                Some((
+                                    func,
+                                    state,
+                                    active.handle,
+                                    active.claim,
+                                    active.activity,
+                                ))
+                            });
+                            let Some((func, state, handle, claim, activity)) = found else {
+                                let _ = reply.send(());
+                                continue;
+                            };
+                            let lua = rt.lua.clone();
+                            let live_tasks = Rc::clone(&rt.live_tasks);
+                            let warm_tools = Rc::clone(&rt.warm_tools);
+                            let gate = Rc::clone(&gate);
+                            let hold = DrainHold::new(&gate);
+                            spawn_local(async move {
+                                let _hold = hold;
+                                activity.drain_progress().await;
+                                let output_len = output.len();
+                                if let Some(func) = func {
+                                    let slot = Some(gate.acquire().await);
+                                    covered(
+                                        slot,
+                                        run_view_done(
+                                            &lua, &handle, func, state, input, output, is_error,
+                                        ),
+                                    )
+                                    .await;
+                                }
+                                drop(ScopeEnd {
+                                    handle: Arc::clone(&handle),
+                                    jobs: with_jobs(&lua, |store| store.reaper()),
+                                    background: BackgroundTasks::of(&lua),
+                                });
+                                let is_current = live_tasks
+                                    .borrow()
+                                    .get(&*call_id)
+                                    .is_some_and(|task| Arc::ptr_eq(&task.handle, &handle));
+                                if is_current {
+                                    live_tasks.borrow_mut().remove(&*call_id);
+                                }
+                                if let Some(root) = resolve_root_buf(&handle) {
+                                    let bytes = lock_cell(&handle).bufs.text_bytes() + output_len;
+                                    let mut cell =
+                                        TaskCell::new(CancelToken::none(), None, None);
+                                    cell.root_buf = Some(root);
+                                    push_warm(
+                                        &warm_tools,
+                                        WarmTool {
+                                            id: call_id.to_string(),
+                                            handle: Arc::new(Mutex::new(cell)),
+                                            bytes,
+                                            _claim: claim,
+                                        },
+                                    );
+                                }
+                                let _ = reply.send(());
+                            });
                         }
                         Request::ComputePermissionScopes {
                             plugin,
@@ -6282,6 +6931,33 @@ pub fn spawn(
                         }
                         Request::CollectPluginOptions { reply } => {
                             let _ = reply.send(collect_plugin_options(&rt.lua));
+                        }
+                        Request::ListResources { reply } => {
+                            let mut uris: Vec<String> = rt
+                                .lua
+                                .app_data_ref::<ResourceStore>()
+                                .map(|store| store.providers.keys().cloned().collect())
+                                .unwrap_or_default();
+                            uris.sort();
+                            let _ = reply.send(uris);
+                        }
+                        Request::ReadResource { uri, cancel, reply } => {
+                            let func = rt.lua.app_data_ref::<ResourceStore>().and_then(|store| {
+                                store
+                                    .providers
+                                    .get(&uri)
+                                    .and_then(|resource| {
+                                        rt.lua.registry_value::<Function>(&resource.read).ok()
+                                    })
+                            });
+                            let Some(func) = func else {
+                                let _ = reply.send(Ok(None));
+                                continue;
+                            };
+                            let lua = rt.lua.clone();
+                            spawn_local(async move {
+                                let _ = reply.send(run_read_resource(&lua, func, uri, cancel).await);
+                            });
                         }
                         Request::CollectPackages { reply } => {
                             let declared = with_packs(&rt.lua, |packs| packs.specs.clone());
@@ -6357,6 +7033,10 @@ pub fn spawn(
                                 let _ = reply.send(());
                                 continue;
                             };
+                            if crate::role::current(&rt.lua).is_executor() {
+                                let _ = reply.send(());
+                                continue;
+                            }
                             let lua = rt.lua.clone();
                             let g = Rc::clone(&gate);
                             let call = ctx.agent().and_then(|agent| agent.call.clone());
@@ -6404,6 +7084,7 @@ pub fn spawn(
         moves,
         layered,
         background,
+        executor_route,
         join: Some(handle),
         shutdown,
         command_reader,

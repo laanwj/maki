@@ -3,6 +3,7 @@ use std::io::{self, Write};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::paths;
 
@@ -147,6 +148,27 @@ fn shift_up(dir: &Path, last: u32) -> io::Result<()> {
 /// same thread and hang the process.
 fn report(args: std::fmt::Arguments<'_>) {
     eprintln!("maki: log rotation: {args}");
+}
+
+#[derive(Clone)]
+pub struct LogSink(Arc<Mutex<RotatingFileWriter>>);
+
+impl LogSink {
+    pub fn new(writer: Arc<Mutex<RotatingFileWriter>>) -> Self {
+        Self(writer)
+    }
+
+    pub fn write_line(&self, line: &str) -> io::Result<()> {
+        let mut writer = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut complete = Vec::with_capacity(line.len() + 1);
+        complete.extend_from_slice(line.as_bytes());
+        complete.push(b'\n');
+        writer.write_all(&complete)
+    }
+
+    pub fn replace(&self, replacement: RotatingFileWriter) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = replacement;
+    }
 }
 
 pub struct RotatingFileWriter {
@@ -630,6 +652,34 @@ mod tests {
             fs::read_to_string(file_path(tmp.path(), 0)).unwrap(),
             format!("{filler}{NEEDLE}{tail}")
         );
+    }
+
+    #[test]
+    fn log_sink_shares_the_writer_and_files_complete_lines() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shared = Arc::new(Mutex::new(
+            RotatingFileWriter::with_limits(tmp.path(), 4096, TEST_MAX_FILES).unwrap(),
+        ));
+        let sink = LogSink::new(Arc::clone(&shared));
+        sink.write_line(r#"{"fields":{"message":"brain"}}"#)
+            .unwrap();
+        shared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .write_all(b"{\"fields\":{\"message\":\"subscriber\"}}\n")
+            .unwrap();
+        sink.write_line(r#"{"fields":{"message":"executor"},"origin":"executor"}"#)
+            .unwrap();
+
+        let records: Vec<serde_json::Value> = fs::read_to_string(file_path(tmp.path(), 0))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(records.len(), 3);
+        assert!(records[0].get("origin").is_none());
+        assert!(records[1].get("origin").is_none());
+        assert_eq!(records[2]["origin"], "executor");
     }
 
     #[test_case(LOG_FILE_NAME, Some(0) ; "primary_is_index_zero")]

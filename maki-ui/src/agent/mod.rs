@@ -61,6 +61,7 @@ impl AgentDeps {
     fn seed(
         &self,
         resumed: &Resumed,
+        cwd_override: Option<String>,
         model_slot: &Arc<ArcSwap<ModelSlot>>,
         config: AgentConfig,
         tool_output_lines: ToolOutputLines,
@@ -72,6 +73,7 @@ impl AgentDeps {
             .map(|handle| McpSession::new(handle, &resumed.history));
         AgentSeed::new(
             resumed.id.clone(),
+            cwd_override,
             Arc::clone(model_slot),
             config,
             tool_output_lines,
@@ -103,16 +105,25 @@ pub(crate) struct AgentHandles {
 
 impl AgentHandles {
     /// Only the agent loop task lives here, see [`AgentDeps`].
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn(
         model_slot: &Arc<ArcSwap<ModelSlot>>,
         resumed: Resumed,
+        cwd_override: Option<String>,
         config: AgentConfig,
         tool_output_lines: ToolOutputLines,
         permissions: &Arc<PermissionManager>,
         lua_handle: EventHandle,
         deps: AgentDeps,
     ) -> Self {
-        let seed = deps.seed(&resumed, model_slot, config, tool_output_lines, permissions);
+        let seed = deps.seed(
+            &resumed,
+            cwd_override,
+            model_slot,
+            config,
+            tool_output_lines,
+            permissions,
+        );
         spawn_agent_internal(unbounded_channel(), seed, resumed, lua_handle, deps, false)
     }
 
@@ -196,8 +207,13 @@ impl AgentHandles {
             frame: app.state.session.frame().cloned(),
             session: None,
         };
+        let cwd_override = self
+            .mailbox
+            .seed()
+            .and_then(|seed| seed.cwd_override.clone());
         let seed = self.deps.seed(
             &resumed,
+            cwd_override,
             model_slot,
             config,
             tool_output_lines,
@@ -368,6 +384,8 @@ mod tests {
     const SEED_NOT_LIVE: &str = "the respawned loop publishes a seed for the app's session";
     const LOST_ID: &str = "toolu_lost_on_exit";
     const AGENT_PANIC: &str = "agent loop panicked";
+    const EXECUTOR_CWD: &str = "/executor/workspace";
+    const CANONICAL_PROMPT: &str = "Working directory: /executor/workspace";
 
     /// `auth_gate` parks a respawned loop in `reload_auth`, before it reads
     /// its queue, until the test drops the gate's sender.
@@ -438,6 +456,14 @@ mod tests {
         model_slot: &Arc<ArcSwap<ModelSlot>>,
         initial_history: Vec<Message>,
     ) -> AgentHandles {
+        spawn_with_cwd(model_slot, initial_history, None)
+    }
+
+    fn spawn_with_cwd(
+        model_slot: &Arc<ArcSwap<ModelSlot>>,
+        initial_history: Vec<Message>,
+        cwd_override: Option<String>,
+    ) -> AgentHandles {
         let permissions = Arc::new(PermissionManager::new(
             PermissionsConfig::default(),
             PathBuf::from("/tmp"),
@@ -450,6 +476,7 @@ mod tests {
                 history: initial_history,
                 ..Resumed::fresh()
             },
+            cwd_override,
             AgentConfig::default(),
             ToolOutputLines::default(),
             &permissions,
@@ -484,6 +511,7 @@ mod tests {
     /// flight until the test lets it go, one permit per call.
     struct RecordingProvider {
         calls: Sender<String>,
+        systems: Option<Sender<String>>,
         gate: Option<AsyncMutex<UnboundedReceiver<()>>>,
     }
 
@@ -492,15 +520,19 @@ mod tests {
             &'a self,
             model: &'a Model,
             _messages: &'a [Message],
-            _system: &'a str,
+            system: &'a str,
             _tools: &'a serde_json::Value,
             _event_tx: &'a UnboundedSender<ProviderEvent>,
             _opts: RequestOptions,
             _session_id: Option<&'a SessionRef>,
         ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
             let id = model.id.clone();
+            let system = system.to_owned();
             Box::pin(async move {
                 let _ = self.calls.send(id);
+                if let Some(systems) = &self.systems {
+                    let _ = systems.send(system);
+                }
                 if let Some(ref gate) = self.gate {
                     gate.lock().await.recv().await.expect(GATE_CLOSED);
                 }
@@ -518,7 +550,27 @@ mod tests {
 
     fn recorder() -> (Arc<dyn Provider>, Receiver<String>) {
         let (calls, reported) = channel();
-        (Arc::new(RecordingProvider { calls, gate: None }), reported)
+        (
+            Arc::new(RecordingProvider {
+                calls,
+                systems: None,
+                gate: None,
+            }),
+            reported,
+        )
+    }
+
+    fn system_recorder() -> (Arc<dyn Provider>, Receiver<String>) {
+        let (calls, _models) = channel();
+        let (systems, prompts) = channel();
+        (
+            Arc::new(RecordingProvider {
+                calls,
+                systems: Some(systems),
+                gate: None,
+            }),
+            prompts,
+        )
     }
 
     fn gated_recorder() -> (Arc<dyn Provider>, Receiver<String>, UnboundedSender<()>) {
@@ -527,6 +579,7 @@ mod tests {
         (
             Arc::new(RecordingProvider {
                 calls,
+                systems: None,
                 gate: Some(AsyncMutex::new(gate)),
             }),
             reported,
@@ -810,6 +863,34 @@ mod tests {
             AgentSeed::background_write_block(id).as_deref(),
             Some(BACKGROUND_PLAN_WRITE_DENIED)
         );
+    }
+
+    #[test]
+    fn split_prompt_keeps_executor_cwd_across_a_respawn() {
+        let _runtime = enter_runtime();
+        let (provider, systems) = system_recorder();
+        let cell = Arc::new(ArcSwap::new(slot(MODEL_A, &provider)));
+        let mut handles = spawn_with_cwd(&cell, Vec::new(), Some(EXECUTOR_CWD.into()));
+
+        push_prompt(&handles, 0, FIRST_PROMPT);
+        assert!(
+            systems
+                .recv_timeout(LONG_TIMEOUT)
+                .expect(NO_CALL)
+                .contains(CANONICAL_PROMPT)
+        );
+        await_turn_end(&mut handles);
+
+        let mut app = crate::app::tests::test_app();
+        respawn(&mut handles, &cell, &mut app);
+        push_prompt(&handles, app.run_id, SECOND_PROMPT);
+        assert!(
+            systems
+                .recv_timeout(LONG_TIMEOUT)
+                .expect(NO_CALL)
+                .contains(CANONICAL_PROMPT)
+        );
+        await_turn_end(&mut handles);
     }
 
     #[tokio::test]

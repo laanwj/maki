@@ -1,26 +1,11 @@
 local shorten_path = require("maki.shorten_path")
 local ToolView = require("maki.tool_view")
+local write_view = require("write_view")
 
 local DESCRIPTION = [[Write content to a file, replacing existing content.
 
 - Creates parent directories if needed.
 - Always read the file first before writing.]]
-
-local function write_view_opts(ctx)
-  local tol = ctx:tool_output_lines()
-  return { max_lines = (tol and tol.write) or 5, keep = "head" }
-end
-
-local function build_view(content, path, ctx)
-  local buf = maki.ui.buf()
-  local view = ToolView.new(buf, write_view_opts(ctx))
-  view:set_highlight(content, path:match("%.([^%.]+)$") or "")
-  view:finish()
-  buf:on("click", function()
-    view:toggle()
-  end)
-  return buf
-end
 
 maki.api.register_tool({
   name = "write",
@@ -52,18 +37,14 @@ maki.api.register_tool({
     },
   },
 
-  header = function(input)
-    local buf = maki.ui.buf()
-    buf:line({ { shorten_path(input.path or ""), "path" } })
-    return buf
-  end,
+  header = write_view.header,
 
   restore = function(input, output, _is_error, ctx)
     local content = input.content or ""
     if content == "" then
-      return ToolView.restore(output, write_view_opts(ctx))
+      return ToolView.restore(output, write_view.view_opts(ctx))
     end
-    return build_view(content, input.path or "", ctx)
+    return write_view.build_view(content, input.path or "", ctx)
   end,
 
   handler = function(input, ctx)
@@ -106,7 +87,7 @@ maki.api.register_tool({
 
     return {
       llm_output = llm_output,
-      body = build_view(content, path, ctx),
+      body = write_view.build_view(content, path, ctx),
       annotation = annotation,
       written_path = path,
     }

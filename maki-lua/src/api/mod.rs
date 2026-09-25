@@ -12,6 +12,7 @@ pub(crate) mod interpreter;
 pub(crate) mod json;
 pub(crate) mod keymap;
 pub(crate) mod log;
+pub(crate) mod mcp;
 pub(crate) mod model;
 pub(crate) mod net;
 pub(crate) mod options;
@@ -38,7 +39,7 @@ use mlua::{Lua, Result as LuaResult, Table, Value};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::api::options::PluginOpts;
-use crate::api::tool::{PendingRules, PendingTools};
+use crate::api::tool::PendingRegistrations;
 use crate::api::util::command::UiAction;
 use crate::plugin_permissions::{Permission, PluginReach, warn_invalid_net_hosts};
 use maki_providers::plugin::DeclAuthority;
@@ -56,8 +57,7 @@ pub(crate) struct Owner {
 
 pub(crate) fn create_maki_global(
     lua: &Lua,
-    pending: PendingTools,
-    pending_rules: PendingRules,
+    pending: PendingRegistrations,
     owner: Owner,
     ui_action_tx: Option<UnboundedSender<UiAction>>,
     reach: &PluginReach,
@@ -71,9 +71,8 @@ pub(crate) fn create_maki_global(
     let api = tool::create_api_table(
         lua,
         pending,
-        pending_rules,
         reach.clone(),
-        Arc::clone(&plugin),
+        owner.clone(),
         opts,
         ui_action_tx.clone(),
     )?;
@@ -92,6 +91,7 @@ pub(crate) fn create_maki_global(
         fs::create_fs_table(lua, permissions, Arc::clone(&plugin))?,
     )?;
     maki.set("log", log::create_log_table(lua, Arc::clone(&plugin))?)?;
+    maki.set("mcp", mcp::create_mcp_table(lua, Arc::clone(&plugin))?)?;
     maki.set("treesitter", treesitter::create_treesitter_table(lua)?)?;
     maki.set("uv", uv::create_uv_table(lua, permissions)?)?;
     maki.set("base64", base64::create_base64_table(lua)?)?;

@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::error::Error;
 use std::fs;
 use std::future::Future;
@@ -8,6 +8,7 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::pin::Pin;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -19,20 +20,25 @@ use maki_storage::{StateDir, blocking};
 use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderName, HeaderValue};
 use reqwest::redirect::{Action, Attempt, Policy};
 use reqwest::{Certificate, Client, ClientBuilder, Error as ReqwestError, StatusCode};
+#[allow(deprecated)]
+use rmcp::model::LoggingMessageNotificationParam;
 use rmcp::model::{
     AudioContent, CallToolRequest, CallToolRequestMethod, CallToolRequestParams,
     CancelledNotification, CancelledNotificationParam, ClientCapabilities, ClientConfig,
-    ClientNotification, ClientRequest, ConstString, ContentBlock, EmbeddedResource, ErrorCode,
-    ErrorData, GetPromptRequestParams, ImageContent, Implementation, InitializeResult,
-    InitializeResultMethod, ListPromptsRequest, ListPromptsRequestMethod, ListResourcesRequest,
-    ListResourcesRequestMethod, ListToolsRequest, ListToolsRequestMethod, MetaObject,
-    PaginatedRequestParams, Prompt, ProtocolVersion, ReadResourceRequest,
-    ReadResourceRequestMethod, ReadResourceRequestParams, RequestId, Resource, ResourceContents,
-    Role, ServerResult, TextContent, Tool,
+    ClientNotification, ClientRequest, ConstString, ContentBlock, CustomNotification,
+    CustomRequest, EmbeddedResource, ErrorCode, ErrorData, GetPromptRequestParams, ImageContent,
+    Implementation, InitializeResult, InitializeResultMethod, ListPromptsRequest,
+    ListPromptsRequestMethod, ListResourcesRequest, ListResourcesRequestMethod, ListToolsRequest,
+    ListToolsRequestMethod, MetaObject, PaginatedRequestParams, ProgressNotificationParam,
+    ProgressToken, Prompt, ProtocolVersion, ReadResourceRequest, ReadResourceRequestMethod,
+    ReadResourceRequestParams, RequestId, RequestMetaObject, Resource, ResourceContents, Role,
+    ServerResult, TextContent, Tool,
 };
 use rmcp::service::{
-    ClientInitializeError, Peer, PeerRequestOptions, RequestHandle, RunningService,
+    ClientInitializeError, NotificationContext, Peer, PeerRequestOptions, RequestHandle,
+    RunningService,
 };
+use rmcp::transport::async_rw::AsyncRwTransport;
 use rmcp::transport::common::http_header::{HEADER_LAST_EVENT_ID, HEADER_SESSION_ID};
 use rmcp::transport::streamable_http_client::{
     StreamableHttpClientTransportConfig, StreamableHttpError,
@@ -41,25 +47,625 @@ use rmcp::transport::{
     AuthClient, AuthorizationManager, DynamicTransportError, IntoTransport,
     StreamableHttpClientTransport,
 };
-use rmcp::{RoleClient, ServiceError, ServiceExt};
+use rmcp::{ClientHandler as RmcpClientHandler, RoleClient, ServiceError, ServiceExt};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout, Command};
-use tokio::time::timeout;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tokio::sync::{Notify, mpsc};
+use tokio::time::{sleep, timeout};
 use tokio_util::task::AbortOnDropHandle;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use super::config::{ServerConfig, Transport};
 use super::error::McpError;
+use super::executor::{
+    CALL_EVENTS_META_KEY, CALL_ROUTE_META_KEY, CallMetadata, EXECUTOR_MAX_LINE_BYTES,
+    EXECUTOR_SERVER_NAME, INSTRUCTIONS_META_KEY, LOG_NOTIFICATION_METHOD, LogPayload,
+    TOOL_OUTPUT_NOTIFICATION_METHOD, TOOL_PROGRESS_NOTIFICATION_METHOD, ToolEventCount,
+    ToolOutputParams, ToolProgressParams, WORKSPACE_METHOD, WorkspaceResult,
+};
 use super::oauth;
-use super::protocol::INSTRUCTIONS_META_KEY;
-use crate::{ChildGuard, InstructionBlock};
+use super::push::ExecutorPush;
+use crate::{ChildGuard, EventSender, InstructionBlock};
 
 pub(super) const CLIENT_NAME: &str = "maki";
 const TOOL_ERROR_CODE: i64 = -1;
 const UNTYPED_BLOB: &str = "binary resource";
 const UNSUPPORTED_BLOCK: &str = "[unsupported content omitted]";
+const RESPONSE_NOTIFICATION_DRAIN: Duration = Duration::from_millis(250);
+const CLOSED_CONNECTION_POLL: Duration = Duration::from_millis(10);
+const MAX_ORPHAN_PROGRESS: usize = 64;
+pub const LOG_PENDING_CAPACITY: usize = 1024;
+
+#[derive(Debug)]
+pub enum ToolNotification {
+    Output(String),
+    Progress(Value),
+}
+
+/// Client-side state for one executor tools/call. The server aliases every
+/// nested event to its own outer call; `call_id` is the independent brain row.
+#[derive(Clone)]
+pub struct RoutedToolCall {
+    pub metadata: CallMetadata,
+    pub call_id: Arc<str>,
+    pub events: EventSender,
+    pub notifications: UnboundedSender<ToolNotification>,
+}
+
+#[derive(Default)]
+pub struct NotificationHub {
+    generation: NotificationGeneration,
+    calls: Mutex<HashMap<Arc<str>, NotificationTrack>>,
+    standard: Mutex<StandardProgress>,
+    flashes: Mutex<HashMap<u64, UnboundedSender<String>>>,
+    logs: Mutex<LogState>,
+    next_track: AtomicU64,
+    next_route: AtomicU64,
+    #[cfg(test)]
+    malformed_logs: AtomicU64,
+    #[cfg(test)]
+    malformed_log_handled: Notify,
+}
+
+struct NotificationTrack {
+    token: u64,
+    call: Arc<CallTrack>,
+}
+
+struct CallTrack {
+    call_id: Arc<str>,
+    events: UnboundedSender<ToolNotification>,
+    state: Mutex<CallTrackState>,
+    changed: Notify,
+}
+
+#[derive(Default)]
+struct CallTrackState {
+    next_sequence: u64,
+    pending: BTreeMap<u64, ToolNotification>,
+    closed: bool,
+}
+
+#[derive(Default)]
+struct StandardProgress {
+    routes: HashMap<ProgressToken, StandardTrack>,
+    pending: HashMap<ProgressToken, Vec<String>>,
+    pending_len: usize,
+}
+
+struct StandardTrack {
+    registration: u64,
+    call_id: Arc<str>,
+    events: UnboundedSender<ToolNotification>,
+}
+
+pub struct NotificationSubscription {
+    hub: Arc<NotificationHub>,
+    route: Arc<str>,
+    token: u64,
+    track: Arc<CallTrack>,
+}
+
+pub struct ProgressSubscription {
+    hub: Arc<NotificationHub>,
+    token: ProgressToken,
+    registration: u64,
+}
+
+#[derive(Debug, thiserror::Error)]
+enum NotificationDrain {
+    #[error("tool notification receiver closed after {received} of {expected} accepted events")]
+    Closed { expected: u64, received: u64 },
+    #[error(
+        "tool response declared {expected} events but only {received} arrived within {RESPONSE_NOTIFICATION_DRAIN:?}"
+    )]
+    Timeout { expected: u64, received: u64 },
+}
+
+pub struct FlashSubscription {
+    hub: Arc<NotificationHub>,
+    token: u64,
+    receiver: UnboundedReceiver<String>,
+}
+
+#[derive(Default)]
+struct LogState {
+    watchers: BTreeMap<u64, UnboundedSender<Value>>,
+    pending: VecDeque<Value>,
+    malformed_warned: bool,
+}
+
+pub struct LogSubscription {
+    hub: Arc<NotificationHub>,
+    token: u64,
+    receiver: UnboundedReceiver<Value>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NotificationGeneration(u64);
+
+impl Default for NotificationGeneration {
+    fn default() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+pub struct NotificationSubscriptions {
+    pub generation: NotificationGeneration,
+    pub flashes: FlashSubscription,
+    pub logs: Option<LogSubscription>,
+}
+
+impl NotificationSubscriptions {
+    pub(crate) fn new(hub: Arc<NotificationHub>, logs: bool) -> Self {
+        Self {
+            generation: hub.generation,
+            flashes: hub.subscribe_flash(),
+            logs: logs.then(|| hub.watch_logs()),
+        }
+    }
+}
+
+impl NotificationHub {
+    pub fn generation(&self) -> NotificationGeneration {
+        self.generation
+    }
+
+    fn next_route(&self) -> Arc<str> {
+        let route = self.next_route.fetch_add(1, Ordering::Relaxed);
+        Arc::from(format!("maki-route-{route}"))
+    }
+
+    fn subscribe(
+        self: &Arc<Self>,
+        route: Arc<str>,
+        call_id: Arc<str>,
+        events: UnboundedSender<ToolNotification>,
+    ) -> NotificationSubscription {
+        let token = self.next_track.fetch_add(1, Ordering::Relaxed);
+        let track = Arc::new(CallTrack {
+            call_id,
+            events,
+            state: Mutex::default(),
+            changed: Notify::new(),
+        });
+        self.calls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                Arc::clone(&route),
+                NotificationTrack {
+                    token,
+                    call: Arc::clone(&track),
+                },
+            );
+        NotificationSubscription {
+            hub: Arc::clone(self),
+            route,
+            token,
+            track,
+        }
+    }
+
+    fn subscribe_progress(
+        self: &Arc<Self>,
+        token: ProgressToken,
+        call_id: Arc<str>,
+        events: UnboundedSender<ToolNotification>,
+    ) -> ProgressSubscription {
+        let registration = self.next_track.fetch_add(1, Ordering::Relaxed);
+        let pending = {
+            let mut standard = self.standard.lock().unwrap_or_else(PoisonError::into_inner);
+            let pending = standard.pending.remove(&token).unwrap_or_default();
+            standard.pending_len -= pending.len();
+            standard.routes.insert(
+                token.clone(),
+                StandardTrack {
+                    registration,
+                    call_id: Arc::clone(&call_id),
+                    events: events.clone(),
+                },
+            );
+            pending
+        };
+        for content in pending {
+            if events.send(ToolNotification::Output(content)).is_err() {
+                debug!(call_id = &*call_id, "standard progress receiver is closed");
+                break;
+            }
+        }
+        ProgressSubscription {
+            hub: Arc::clone(self),
+            token,
+            registration,
+        }
+    }
+
+    fn route_standard_progress(&self, params: ProgressNotificationParam) {
+        let Some(content) = params.message else {
+            return;
+        };
+        let mut standard = self.standard.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(route) = standard.routes.get(&params.progress_token) {
+            if route
+                .events
+                .send(ToolNotification::Output(content))
+                .is_err()
+            {
+                debug!(
+                    call_id = &*route.call_id,
+                    "standard progress receiver is closed"
+                );
+            }
+            return;
+        }
+        if standard.pending_len == MAX_ORPHAN_PROGRESS {
+            debug!("dropping excess standard progress with no registered route");
+            return;
+        }
+        standard.pending_len += 1;
+        standard
+            .pending
+            .entry(params.progress_token)
+            .or_default()
+            .push(content);
+    }
+
+    pub fn watch_logs(self: &Arc<Self>) -> LogSubscription {
+        let token = self.next_track.fetch_add(1, Ordering::Relaxed);
+        let (sender, receiver) = mpsc::unbounded_channel();
+        {
+            let mut logs = self.logs.lock().unwrap_or_else(PoisonError::into_inner);
+            logs.watchers.insert(token, sender.clone());
+            for record in logs.pending.drain(..) {
+                if sender.send(record).is_err() {
+                    break;
+                }
+            }
+        }
+        LogSubscription {
+            hub: Arc::clone(self),
+            token,
+            receiver,
+        }
+    }
+
+    fn route_log(&self, record: Value) {
+        let mut logs = self.logs.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut record = record;
+        while let Some((token, sender)) = logs
+            .watchers
+            .first_key_value()
+            .map(|(token, sender)| (*token, sender.clone()))
+        {
+            match sender.send(record) {
+                Ok(()) => return,
+                Err(error) => {
+                    record = error.0;
+                    logs.watchers.remove(&token);
+                }
+            }
+        }
+        if logs.pending.len() == LOG_PENDING_CAPACITY {
+            logs.pending.pop_front();
+        }
+        logs.pending.push_back(record);
+    }
+
+    fn invalid_log(&self) {
+        #[cfg(test)]
+        {
+            self.malformed_logs.fetch_add(1, Ordering::Relaxed);
+            self.malformed_log_handled.notify_one();
+        }
+        let mut logs = self.logs.lock().unwrap_or_else(PoisonError::into_inner);
+        if logs.malformed_warned {
+            return;
+        }
+        logs.malformed_warned = true;
+        warn!(
+            method = LOG_NOTIFICATION_METHOD,
+            "discarding malformed executor log notification"
+        );
+    }
+
+    #[cfg(test)]
+    async fn wait_for_invalid_logs(&self, expected: u64) {
+        loop {
+            let handled = self.malformed_log_handled.notified();
+            if self.malformed_logs.load(Ordering::Relaxed) >= expected {
+                return;
+            }
+            handled.await;
+        }
+    }
+
+    /// Flash notices have no backlog: only live subscribers receive the exact
+    /// `{ "flash": "text" }` logging-data shape.
+    pub fn subscribe_flash(self: &Arc<Self>) -> FlashSubscription {
+        let token = self.next_track.fetch_add(1, Ordering::Relaxed);
+        let (sender, receiver) = mpsc::unbounded_channel();
+        self.flashes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(token, sender);
+        FlashSubscription {
+            hub: Arc::clone(self),
+            token,
+            receiver,
+        }
+    }
+
+    fn route_output(&self, params: ToolOutputParams) {
+        self.route(
+            &params.route,
+            params.sequence,
+            ToolNotification::Output(params.content),
+        );
+    }
+
+    fn route_progress(&self, params: ToolProgressParams) {
+        self.route(
+            &params.route,
+            params.sequence,
+            ToolNotification::Progress(params.payload),
+        );
+    }
+
+    fn route(&self, route: &str, sequence: u64, event: ToolNotification) {
+        let track = self
+            .calls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(route)
+            .map(|track| Arc::clone(&track.call));
+        let Some(track) = track else {
+            debug!(
+                route,
+                sequence, "skipping notification without a live tool route"
+            );
+            return;
+        };
+        let call_id = &track.call_id;
+        let mut state = track.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.closed || sequence < state.next_sequence {
+            debug!(
+                call_id = &**call_id,
+                sequence, "skipping duplicate or closed tool notification"
+            );
+            return;
+        }
+        state.pending.insert(sequence, event);
+        while state.pending.contains_key(&state.next_sequence) {
+            let sequence = state.next_sequence;
+            let event = state.pending.remove(&sequence).expect("present above");
+            if track.events.send(event).is_err() {
+                debug!(
+                    call_id = &**call_id,
+                    sequence, "tool notification receiver is closed"
+                );
+                state.next_sequence = sequence + 1;
+                state.pending.clear();
+                state.closed = true;
+                drop(state);
+                track.changed.notify_waiters();
+                return;
+            }
+            state.next_sequence += 1;
+        }
+        drop(state);
+        track.changed.notify_waiters();
+    }
+
+    #[allow(deprecated)]
+    fn route_logging(&self, params: LoggingMessageNotificationParam) {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct FlashData {
+            flash: String,
+        }
+
+        let Ok(FlashData { flash }) = serde_json::from_value(params.data) else {
+            return;
+        };
+        self.flashes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|_, subscriber| subscriber.send(flash.clone()).is_ok());
+    }
+}
+
+impl NotificationSubscription {
+    async fn drained(
+        &self,
+        expected: u64,
+        transport_closed: impl Fn() -> bool,
+    ) -> Result<(), NotificationDrain> {
+        let result = timeout(RESPONSE_NOTIFICATION_DRAIN, async {
+            loop {
+                let changed = self.track.changed.notified();
+                let (received, closed) = {
+                    let state = self
+                        .track
+                        .state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    (state.next_sequence, state.closed)
+                };
+                if received >= expected {
+                    return Ok(());
+                }
+                if closed || transport_closed() {
+                    return Err(NotificationDrain::Closed { expected, received });
+                }
+                tokio::select! {
+                    () = changed => {}
+                    () = sleep(CLOSED_CONNECTION_POLL) => {}
+                }
+            }
+        })
+        .await;
+        match result {
+            Ok(result) => result,
+            Err(_) => {
+                let received = self
+                    .track
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .next_sequence;
+                Err(NotificationDrain::Timeout { expected, received })
+            }
+        }
+    }
+}
+
+impl Drop for NotificationSubscription {
+    fn drop(&mut self) {
+        let mut calls = self
+            .hub
+            .calls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if calls
+            .get(&self.route)
+            .is_some_and(|track| track.token == self.token)
+        {
+            calls.remove(&self.route);
+        }
+    }
+}
+
+impl Drop for ProgressSubscription {
+    fn drop(&mut self) {
+        let mut standard = self
+            .hub
+            .standard
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if standard
+            .routes
+            .get(&self.token)
+            .is_some_and(|route| route.registration == self.registration)
+        {
+            standard.routes.remove(&self.token);
+        }
+        if let Some(pending) = standard.pending.remove(&self.token) {
+            standard.pending_len -= pending.len();
+        }
+    }
+}
+
+impl FlashSubscription {
+    pub async fn recv(&mut self) -> Option<String> {
+        self.receiver.recv().await
+    }
+
+    pub fn drain(&mut self) -> Vec<String> {
+        let mut messages = Vec::new();
+        while let Ok(message) = self.receiver.try_recv() {
+            messages.push(message);
+        }
+        messages
+    }
+}
+
+impl Drop for FlashSubscription {
+    fn drop(&mut self) {
+        self.hub
+            .flashes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.token);
+    }
+}
+
+impl LogSubscription {
+    pub async fn recv(&mut self) -> Option<Value> {
+        self.receiver.recv().await
+    }
+
+    pub fn try_recv(&mut self) -> Result<Value, mpsc::error::TryRecvError> {
+        self.receiver.try_recv()
+    }
+}
+
+impl Drop for LogSubscription {
+    fn drop(&mut self) {
+        self.hub
+            .logs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .watchers
+            .remove(&self.token);
+    }
+}
+
+#[derive(Clone)]
+pub struct ClientHandler {
+    info: ClientConfig,
+    notifications: Arc<NotificationHub>,
+}
+
+impl RmcpClientHandler for ClientHandler {
+    async fn on_custom_notification(
+        &self,
+        notification: CustomNotification,
+        _context: NotificationContext<RoleClient>,
+    ) {
+        if notification.method == LOG_NOTIFICATION_METHOD {
+            match notification.params_as::<LogPayload>() {
+                Ok(Some(LogPayload { record })) => self.notifications.route_log(record),
+                Ok(None) | Err(_) => self.notifications.invalid_log(),
+            }
+            return;
+        }
+        let routed = match notification.method.as_str() {
+            TOOL_OUTPUT_NOTIFICATION_METHOD => notification
+                .params_as::<ToolOutputParams>()
+                .map(|params| params.map(|params| self.notifications.route_output(params))),
+            TOOL_PROGRESS_NOTIFICATION_METHOD => notification
+                .params_as::<ToolProgressParams>()
+                .map(|params| params.map(|params| self.notifications.route_progress(params))),
+            _ => return,
+        };
+        match routed {
+            Ok(Some(())) => {}
+            Ok(None) => debug!(
+                method = notification.method,
+                "tool notification has no params"
+            ),
+            Err(error) => {
+                debug!(method = notification.method, %error, "invalid tool notification")
+            }
+        }
+    }
+
+    async fn on_progress(
+        &self,
+        params: ProgressNotificationParam,
+        _context: NotificationContext<RoleClient>,
+    ) {
+        self.notifications.route_standard_progress(params);
+    }
+
+    #[allow(deprecated)]
+    async fn on_logging_message(
+        &self,
+        params: LoggingMessageNotificationParam,
+        _context: NotificationContext<RoleClient>,
+    ) {
+        self.notifications.route_logging(params);
+    }
+
+    fn get_info(&self) -> ClientConfig {
+        self.info.clone()
+    }
+}
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -69,6 +675,30 @@ pub trait McpTransport: Send + Sync {
         name: &'a str,
         args: &'a Value,
     ) -> BoxFuture<'a, Result<ToolReply, McpError>>;
+    /// Routed metadata is an executor kernel concern. Other MCP servers keep
+    /// the ordinary tools/call shape.
+    fn call_tool_with_metadata<'a>(
+        &'a self,
+        name: &'a str,
+        args: &'a Value,
+        _metadata: CallMetadata,
+    ) -> BoxFuture<'a, Result<ToolReply, McpError>> {
+        self.call_tool(name, args)
+    }
+    fn call_tool_with_route<'a>(
+        &'a self,
+        name: &'a str,
+        args: &'a Value,
+        route: RoutedToolCall,
+    ) -> BoxFuture<'a, Result<ToolReply, McpError>> {
+        self.call_tool_with_metadata(name, args, route.metadata)
+    }
+    fn notification_hub(&self) -> Option<Arc<NotificationHub>> {
+        None
+    }
+    fn watch_logs(&self) -> Option<LogSubscription> {
+        self.notification_hub().map(|hub| hub.watch_logs())
+    }
     fn get_prompt<'a>(
         &'a self,
         name: &'a str,
@@ -104,9 +734,11 @@ pub struct Connection {
     peer: Peer<RoleClient>,
     /// Taken by `shutdown`, which waits for the session to close, including
     /// the DELETE that ends an HTTP session.
-    service: Mutex<Option<RunningService<RoleClient, ClientConfig>>>,
+    service: Mutex<Option<RunningService<RoleClient, ClientHandler>>>,
+    notifications: Arc<NotificationHub>,
     timeout: Duration,
     startup_timeout: Duration,
+    executor: bool,
     process: Option<StdioProcess>,
 }
 
@@ -165,7 +797,20 @@ pub async fn connect(
     config: &ServerConfig,
     storage: Option<&StateDir>,
 ) -> Result<Connection, McpError> {
+    connect_with_push(config, storage, None).await
+}
+
+pub async fn connect_with_push(
+    config: &ServerConfig,
+    storage: Option<&StateDir>,
+    executor_push: Option<&ExecutorPush>,
+) -> Result<Connection, McpError> {
     let name = config.name.as_str();
+    if executor_push.is_some() && name != EXECUTOR_SERVER_NAME {
+        return Err(McpError::Config(
+            "an executor push can only initialize the reserved executor server".into(),
+        ));
+    }
     let (service, process) = within(config.startup_timeout, name, async {
         match &config.transport {
             Transport::Stdio {
@@ -174,7 +819,7 @@ pub async fn connect(
                 environment,
             } => {
                 let (stdout, stdin, process) = spawn_stdio(name, program, args, environment)?;
-                let service = serve(name, (stdout, stdin)).await?;
+                let service = serve(name, (stdout, stdin), executor_push).await?;
                 Ok((service, Some(process)))
             }
             Transport::Http {
@@ -183,7 +828,15 @@ pub async fn connect(
                 ca_file,
                 ..
             } => Ok((
-                connect_http(name, url, headers, ca_file.as_deref(), storage).await?,
+                connect_http(
+                    name,
+                    url,
+                    headers,
+                    ca_file.as_deref(),
+                    storage,
+                    executor_push,
+                )
+                .await?,
                 None,
             )),
             Transport::Socket { path } => {
@@ -192,7 +845,16 @@ pub async fn connect(
                     let stream = tokio::net::UnixStream::connect(path)
                         .await
                         .map_err(|e| start_failed(name, e))?;
-                    Ok((serve(name, stream).await?, None))
+                    let (read, write) = stream.into_split();
+                    let service = if config.name == EXECUTOR_SERVER_NAME {
+                        let transport =
+                            AsyncRwTransport::<rmcp::RoleClient, _, _>::new_client(read, write)
+                                .with_max_line_length(EXECUTOR_MAX_LINE_BYTES);
+                        serve(name, transport, executor_push).await?
+                    } else {
+                        serve(name, (read, write), executor_push).await?
+                    };
+                    Ok((service, None))
                 }
                 #[cfg(not(unix))]
                 {
@@ -209,9 +871,11 @@ pub async fn connect(
     Ok(Connection {
         name: Arc::from(name),
         peer: service.peer().clone(),
+        notifications: Arc::clone(&service.service().notifications),
         service: Mutex::new(Some(service)),
         timeout: config.timeout,
         startup_timeout: config.startup_timeout,
+        executor: config.name == EXECUTOR_SERVER_NAME,
         process,
     })
 }
@@ -295,8 +959,167 @@ impl Connection {
         Ok(result.contents)
     }
 
+    pub fn notification_hub(&self) -> Arc<NotificationHub> {
+        Arc::clone(&self.notifications)
+    }
+
+    /// The configured timeout bounds initialize and catalog requests. Executor
+    /// tools instead live until completion or cancellation, as native tools do.
+    async fn call_tool_inner(
+        &self,
+        name: &str,
+        args: &Value,
+        metadata: Option<CallMetadata>,
+        route: Option<RoutedToolCall>,
+    ) -> Result<ToolReply, McpError> {
+        let metadata = route
+            .as_ref()
+            .map(|route| route.metadata.clone())
+            .or(metadata);
+        if self.executor && metadata.is_none() {
+            return Err(McpError::Config(format!(
+                "executor tools/call {name} needs _meta.maki.call"
+            )));
+        }
+        // Registration precedes send: an immediate first notification cannot
+        // outrun its route, and the subscription dies with this raw future.
+        let subscription = route.as_ref().map(|route| {
+            let route_id = self.notifications.next_route();
+            let subscription = self.notifications.subscribe(
+                Arc::clone(&route_id),
+                Arc::clone(&route.call_id),
+                route.notifications.clone(),
+            );
+            (route_id, subscription)
+        });
+        let start = Instant::now();
+        let mut params = CallToolRequestParams::new(name.to_owned());
+        if let Value::Object(arguments) = args {
+            params = params.with_arguments(arguments.clone());
+        }
+        if self.executor {
+            let mut meta = metadata
+                .expect("checked above")
+                .into_meta()
+                .map_err(|error| McpError::Config(error.to_string()))?;
+            if let Some((route_id, _)) = &subscription {
+                meta.0.0.insert(
+                    CALL_ROUTE_META_KEY.into(),
+                    Value::String(route_id.to_string()),
+                );
+            }
+            params.meta = Some(meta);
+        }
+        let request = ClientRequest::CallToolRequest(CallToolRequest::new(params));
+        let call = async {
+            let handle = self
+                .peer
+                .send_cancellable_request(request, PeerRequestOptions::no_options())
+                .await?;
+            let _progress = route.as_ref().map(|route| {
+                self.notifications.subscribe_progress(
+                    handle.progress_token.clone(),
+                    Arc::clone(&route.call_id),
+                    route.notifications.clone(),
+                )
+            });
+            let mut abandoned = AbandonedRequestGuard::new(&handle);
+            let result = handle.await_response().await;
+            abandoned.disarm();
+            result
+        };
+        let result = if self.executor {
+            call.await
+                .map_err(|error| service_error(&self.name, error))?
+        } else {
+            self.request(call).await?
+        };
+        let parsed: RawCallToolResult = match &result {
+            ServerResult::CallToolResult(_) | ServerResult::CustomResult(_) => {
+                reparse(&self.name, CallToolRequestMethod::VALUE, &result)?
+            }
+            other => {
+                return Err(McpError::InvalidReply {
+                    server: self.name.to_string(),
+                    method: CallToolRequestMethod::VALUE,
+                    reason: format!("expected a tools/call result, got {other:?}"),
+                });
+            }
+        };
+        if let Some((_, subscription)) = &subscription {
+            let count = parsed
+                .notification_count()
+                .map_err(|error| McpError::InvalidReply {
+                    server: self.name.to_string(),
+                    method: CallToolRequestMethod::VALUE,
+                    reason: format!("_meta.{CALL_EVENTS_META_KEY}: {error}"),
+                })?;
+            if let Some(count) = count {
+                subscription
+                    .drained(count, || self.peer.is_transport_closed())
+                    .await
+                    .map_err(|error| McpError::InvalidReply {
+                        server: self.name.to_string(),
+                        method: CallToolRequestMethod::VALUE,
+                        reason: error.to_string(),
+                    })?;
+            }
+        }
+        let is_error = parsed.is_error;
+        let reply = parsed
+            .into_reply()
+            .map_err(|error| McpError::InvalidReply {
+                server: self.name.to_string(),
+                method: CallToolRequestMethod::VALUE,
+                reason: format!("_meta.maki.instructions: {error}"),
+            })?;
+        if is_error {
+            return Err(McpError::RpcError {
+                server: self.name.to_string(),
+                code: TOOL_ERROR_CODE,
+                message: reply.text,
+            });
+        }
+        info!(
+            server = &*self.name,
+            tool = name,
+            duration_ms = start.elapsed().as_millis() as u64,
+            image_count = reply.images.len(),
+            has_image = !reply.images.is_empty(),
+            "MCP tools/call response"
+        );
+        Ok(reply)
+    }
+
     // TODO: back to `list_all_tools`/`list_all_prompts` when rmcp keeps the parse error:
     // https://github.com/modelcontextprotocol/rust-sdk/issues/1415
+    pub(crate) async fn workspace(&self) -> Result<String, McpError> {
+        let request = ClientRequest::CustomRequest(CustomRequest::new(
+            WORKSPACE_METHOD,
+            Some(Value::Object(Default::default())),
+        ));
+        let result = match self.send(request).await? {
+            ServerResult::CustomResult(result) => result,
+            other => reparse(&self.name, WORKSPACE_METHOD, &other)?,
+        };
+        let workspace =
+            result
+                .result_as::<WorkspaceResult>()
+                .map_err(|error| McpError::InvalidReply {
+                    server: self.name.to_string(),
+                    method: WORKSPACE_METHOD,
+                    reason: error.to_string(),
+                })?;
+        if workspace.cwd.is_empty() || !Path::new(&workspace.cwd).is_absolute() {
+            return Err(McpError::InvalidReply {
+                server: self.name.to_string(),
+                method: WORKSPACE_METHOD,
+                reason: "cwd must be a non-empty absolute path".into(),
+            });
+        }
+        Ok(workspace.cwd)
+    }
+
     /// rmcp's typed requests turn a reply they can't parse into a bare
     /// "unexpected response", so this hands back the raw result for
     /// [`reparse`].
@@ -336,62 +1159,29 @@ impl McpTransport for Connection {
         name: &'a str,
         args: &'a Value,
     ) -> BoxFuture<'a, Result<ToolReply, McpError>> {
-        Box::pin(async move {
-            let start = Instant::now();
-            let mut params = CallToolRequestParams::new(name.to_owned());
-            if let Value::Object(arguments) = args {
-                params = params.with_arguments(arguments.clone());
-            }
-            let request = ClientRequest::CallToolRequest(CallToolRequest::new(params));
-            let result = self
-                .request(async {
-                    let handle = self
-                        .peer
-                        .send_cancellable_request(request, PeerRequestOptions::no_options())
-                        .await?;
-                    let mut abandoned = AbandonedRequestGuard::new(&handle);
-                    let result = handle.await_response().await;
-                    abandoned.disarm();
-                    result
-                })
-                .await?;
-            let parsed: RawCallToolResult = match &result {
-                ServerResult::CallToolResult(_) | ServerResult::CustomResult(_) => {
-                    reparse(&self.name, CallToolRequestMethod::VALUE, &result)?
-                }
-                other => {
-                    return Err(McpError::InvalidReply {
-                        server: self.name.to_string(),
-                        method: CallToolRequestMethod::VALUE,
-                        reason: format!("expected a tools/call result, got {other:?}"),
-                    });
-                }
-            };
-            let is_error = parsed.is_error;
-            let reply = parsed
-                .into_reply()
-                .map_err(|error| McpError::InvalidReply {
-                    server: self.name.to_string(),
-                    method: CallToolRequestMethod::VALUE,
-                    reason: format!("_meta.maki.instructions: {error}"),
-                })?;
-            if is_error {
-                return Err(McpError::RpcError {
-                    server: self.name.to_string(),
-                    code: TOOL_ERROR_CODE,
-                    message: reply.text,
-                });
-            }
-            info!(
-                server = &*self.name,
-                tool = name,
-                duration_ms = start.elapsed().as_millis() as u64,
-                image_count = reply.images.len(),
-                has_image = !reply.images.is_empty(),
-                "MCP tools/call response"
-            );
-            Ok(reply)
-        })
+        Box::pin(async move { self.call_tool_inner(name, args, None, None).await })
+    }
+
+    fn call_tool_with_metadata<'a>(
+        &'a self,
+        name: &'a str,
+        args: &'a Value,
+        metadata: CallMetadata,
+    ) -> BoxFuture<'a, Result<ToolReply, McpError>> {
+        Box::pin(async move { self.call_tool_inner(name, args, Some(metadata), None).await })
+    }
+
+    fn call_tool_with_route<'a>(
+        &'a self,
+        name: &'a str,
+        args: &'a Value,
+        route: RoutedToolCall,
+    ) -> BoxFuture<'a, Result<ToolReply, McpError>> {
+        Box::pin(async move { self.call_tool_inner(name, args, None, Some(route)).await })
+    }
+
+    fn notification_hub(&self) -> Option<Arc<NotificationHub>> {
+        Some(self.notification_hub())
     }
 
     fn list_resources(&self) -> BoxFuture<'_, Result<Vec<Resource>, McpError>> {
@@ -452,23 +1242,38 @@ impl McpTransport for Connection {
     }
 }
 
-fn client_config() -> ClientConfig {
-    ClientConfig::new(
+fn client_handler(push: Option<&ExecutorPush>) -> Result<ClientHandler, McpError> {
+    let mut config = ClientConfig::new(
         ClientCapabilities::default(),
         Implementation::new(CLIENT_NAME, env!("CARGO_PKG_VERSION")),
     )
-    .with_protocol_version(ProtocolVersion::LATEST_WITH_INITIALIZE)
+    .with_protocol_version(ProtocolVersion::LATEST_WITH_INITIALIZE);
+    if let Some(push) = push {
+        use super::executor::EXECUTOR_PUSH_META_KEY;
+
+        let mut meta = serde_json::Map::new();
+        meta.insert(
+            EXECUTOR_PUSH_META_KEY.into(),
+            serde_json::to_value(push).map_err(|error| McpError::Config(error.to_string()))?,
+        );
+        config.meta = Some(RequestMetaObject::from(meta));
+    }
+    Ok(ClientHandler {
+        info: config,
+        notifications: Arc::new(NotificationHub::default()),
+    })
 }
 
 async fn serve<T, E, A>(
     name: &str,
     transport: T,
-) -> Result<RunningService<RoleClient, ClientConfig>, McpError>
+    executor_push: Option<&ExecutorPush>,
+) -> Result<RunningService<RoleClient, ClientHandler>, McpError>
 where
     T: IntoTransport<RoleClient, E, A>,
     E: Error + Send + Sync + 'static,
 {
-    client_config()
+    client_handler(executor_push)?
         .serve(transport)
         .await
         .map_err(|e| init_error(name, e))
@@ -526,7 +1331,8 @@ async fn connect_http(
     headers: &HashMap<String, String>,
     ca_file: Option<&Path>,
     storage: Option<&StateDir>,
-) -> Result<RunningService<RoleClient, ClientConfig>, McpError> {
+    executor_push: Option<&ExecutorPush>,
+) -> Result<RunningService<RoleClient, ClientHandler>, McpError> {
     let custom_headers = header_map(name, headers).map_err(|reason| start_failed(name, reason))?;
     let oauth_storage = storage.filter(|_| !custom_headers.contains_key(&AUTHORIZATION));
     let refreshes = oauth_storage.is_some();
@@ -569,6 +1375,7 @@ async fn connect_http(
     serve(
         name,
         StreamableHttpClientTransport::with_client(client, config),
+        executor_push,
     )
     .await
 }
@@ -818,6 +1625,15 @@ where
 }
 
 impl RawCallToolResult {
+    fn notification_count(&self) -> Result<Option<u64>, serde_json::Error> {
+        self.meta
+            .as_ref()
+            .and_then(|meta| meta.0.get(CALL_EVENTS_META_KEY).cloned())
+            .map(serde_json::from_value::<ToolEventCount>)
+            .transpose()
+            .map(|count| count.map(|count| count.count))
+    }
+
     fn into_reply(self) -> Result<ToolReply, serde_json::Error> {
         let instructions = self
             .meta
@@ -941,6 +1757,7 @@ mod tests {
 
     use maki_providers::ImageMediaType;
     use maki_storage::auth::{McpAuthData, OAuthTokens, load_mcp_auth, now_millis, save_mcp_auth};
+    use rmcp::model::NumberOrString;
     use rmcp::transport::auth::AuthorizationMetadata;
     use serde_json::json;
     use test_case::test_case;
@@ -982,6 +1799,241 @@ mod tests {
     const SPA_HTML: &str = "<!doctype html><div id=\"app\"></div>";
     const REDIRECT_PATH: &str = "/redirect";
     const BAD_PEM: &str = "-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----\n";
+
+    #[derive(Clone, Default)]
+    struct WarningCapture(Arc<Mutex<Vec<u8>>>);
+
+    struct WarningCaptureGuard(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for WarningCaptureGuard {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for WarningCapture {
+        type Writer = WarningCaptureGuard;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            WarningCaptureGuard(Arc::clone(&self.0))
+        }
+    }
+
+    fn output_notification(route: &str, sequence: u64, content: &str) -> ToolOutputParams {
+        ToolOutputParams {
+            id: "executor-outer".into(),
+            route: route.into(),
+            sequence,
+            content: content.into(),
+        }
+    }
+
+    #[test]
+    fn client_info_matches_the_existing_initialize_contract() {
+        let config = RmcpClientHandler::get_info(&client_handler(None).unwrap());
+        assert_eq!(config.capabilities, ClientCapabilities::default());
+        assert_eq!(config.client_info.name, CLIENT_NAME);
+        assert_eq!(config.client_info.version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(
+            config.protocol_version,
+            ProtocolVersion::LATEST_WITH_INITIALIZE
+        );
+    }
+
+    #[test]
+    fn routes_are_independent_of_display_ids_and_resequence_per_route() {
+        let hub = Arc::new(NotificationHub::default());
+        let (first_events, mut first) = mpsc::unbounded_channel();
+        let first_call = hub.subscribe(
+            Arc::from("route-a"),
+            Arc::from("shared-display"),
+            first_events,
+        );
+        let (second_events, mut second) = mpsc::unbounded_channel();
+        let second_call = hub.subscribe(
+            Arc::from("route-b"),
+            Arc::from("shared-display"),
+            second_events,
+        );
+
+        hub.route_output(output_notification("route-a", 1, "first-late"));
+        hub.route_output(output_notification("route-b", 0, "second-early"));
+        assert!(matches!(
+            second.try_recv().unwrap(),
+            ToolNotification::Output(content) if content == "second-early"
+        ));
+        assert!(first.try_recv().is_err());
+        hub.route_output(output_notification("route-a", 0, "first-early"));
+        for content in ["first-early", "first-late"] {
+            assert!(matches!(
+                first.try_recv().unwrap(),
+                ToolNotification::Output(actual) if actual == content
+            ));
+        }
+        assert!(second.try_recv().is_err());
+
+        drop(first_call);
+        let (third_events, mut third) = mpsc::unbounded_channel();
+        let third_call = hub.subscribe(
+            Arc::from("route-c"),
+            Arc::from("shared-display"),
+            third_events,
+        );
+        hub.route_output(output_notification("route-a", 2, "stale"));
+        hub.route_output(output_notification("route-b", 1, "second-late"));
+        assert!(third.try_recv().is_err());
+        assert!(matches!(
+            second.try_recv().unwrap(),
+            ToolNotification::Output(content) if content == "second-late"
+        ));
+        drop((second_call, third_call));
+        hub.route_output(output_notification("route-c", 0, "after drop"));
+        assert!(third.try_recv().is_err());
+        assert!(hub.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn stale_route_drop_cannot_remove_a_reused_route_key() {
+        let hub = Arc::new(NotificationHub::default());
+        let (stale_events, _stale_receiver) = mpsc::unbounded_channel();
+        let stale = hub.subscribe(Arc::from("route"), Arc::from("old"), stale_events);
+        let (events, mut receiver) = mpsc::unbounded_channel();
+        let current = hub.subscribe(Arc::from("route"), Arc::from("new"), events);
+
+        drop(stale);
+        hub.route_output(output_notification("route", 0, "current"));
+
+        assert!(matches!(
+            receiver.try_recv().unwrap(),
+            ToolNotification::Output(content) if content == "current"
+        ));
+        drop(current);
+        assert!(hub.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn standard_progress_buffers_until_the_actual_token_is_registered() {
+        let hub = Arc::new(NotificationHub::default());
+        let token = ProgressToken(NumberOrString::String(Arc::from("sdk-token")));
+        hub.route_standard_progress(
+            ProgressNotificationParam::new(token.clone(), 17.0)
+                .with_total(20.0)
+                .with_message("full progress content"),
+        );
+        let (events, mut receiver) = mpsc::unbounded_channel();
+        let route = hub.subscribe_progress(token.clone(), Arc::from("outer"), events);
+
+        assert!(matches!(
+            receiver.try_recv().unwrap(),
+            ToolNotification::Output(content) if content == "full progress content"
+        ));
+        assert!(receiver.try_recv().is_err());
+        hub.route_standard_progress(ProgressNotificationParam::new(token.clone(), 18.0));
+        assert!(receiver.try_recv().is_err());
+        drop(route);
+        hub.route_standard_progress(
+            ProgressNotificationParam::new(token, 19.0).with_message("late"),
+        );
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[allow(deprecated)]
+    #[test]
+    fn standard_logging_forwards_only_the_exact_flash_object_without_backlog() {
+        use rmcp::model::LoggingLevel;
+
+        let hub = Arc::new(NotificationHub::default());
+        hub.route_logging(LoggingMessageNotificationParam::new(
+            LoggingLevel::Info,
+            json!({"flash": "before subscription"}),
+        ));
+        let mut flashes = hub.subscribe_flash();
+        assert!(flashes.drain().is_empty());
+        for data in [
+            json!("plain logs stay logs"),
+            json!({"flash": "x", "extra": true}),
+        ] {
+            hub.route_logging(LoggingMessageNotificationParam::new(
+                LoggingLevel::Info,
+                data,
+            ));
+        }
+        assert!(flashes.drain().is_empty());
+        hub.route_logging(LoggingMessageNotificationParam::new(
+            LoggingLevel::Notice,
+            json!({"flash": "visible"}),
+        ));
+        assert_eq!(flashes.drain(), ["visible"]);
+        drop(flashes);
+        hub.route_logging(LoggingMessageNotificationParam::new(
+            LoggingLevel::Info,
+            json!({"flash": "not retained"}),
+        ));
+        let mut later = hub.subscribe_flash();
+        assert!(later.drain().is_empty());
+
+        hub.route_log(json!({"fields": {"message": "file only"}}));
+        assert!(later.drain().is_empty());
+        assert_eq!(
+            hub.logs
+                .lock()
+                .unwrap()
+                .pending
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>(),
+            [json!({"fields": {"message": "file only"}})]
+        );
+    }
+
+    #[test]
+    fn log_watch_replays_pending_once_and_routes_live_records_to_the_first_watcher() {
+        let hub = Arc::new(NotificationHub::default());
+        hub.route_log(json!({"sequence": 0, "typed": {"kept": true}}));
+        let mut first = hub.watch_logs();
+        assert_eq!(
+            first.try_recv().unwrap(),
+            json!({"sequence": 0, "typed": {"kept": true}})
+        );
+        let mut second = hub.watch_logs();
+        hub.route_log(json!({"sequence": 1}));
+        assert_eq!(first.try_recv().unwrap(), json!({"sequence": 1}));
+        assert!(second.try_recv().is_err());
+        drop(first);
+        hub.route_log(json!({"sequence": 2}));
+        assert_eq!(second.try_recv().unwrap(), json!({"sequence": 2}));
+        drop(second);
+        hub.route_log(json!({"sequence": 3}));
+        let mut third = hub.watch_logs();
+        assert_eq!(third.try_recv().unwrap(), json!({"sequence": 3}));
+        assert!(third.try_recv().is_err());
+    }
+
+    #[test]
+    fn pending_logs_are_capped_and_a_closed_queue_does_not_panic() {
+        let hub = Arc::new(NotificationHub::default());
+        for sequence in 0..(LOG_PENDING_CAPACITY + 100) {
+            hub.route_log(json!({"sequence": sequence}));
+        }
+        let mut logs = hub.watch_logs();
+        for sequence in 100..(LOG_PENDING_CAPACITY + 100) {
+            assert_eq!(logs.try_recv().unwrap(), json!({"sequence": sequence}));
+        }
+        assert!(logs.try_recv().is_err());
+        drop(logs);
+
+        let mut closed = hub.watch_logs();
+        closed.receiver.close();
+        hub.route_log(json!({"closed": true}));
+        let mut next = hub.watch_logs();
+        assert_eq!(next.try_recv().unwrap(), json!({"closed": true}));
+        drop(closed);
+    }
 
     struct Request {
         method: String,
@@ -1800,6 +2852,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_response_cannot_overclaim_notifications_and_hang_the_drain() {
+        let base = spawn_server(|req| {
+            if req.body["method"] == "tools/call" {
+                return rpc_result(
+                    &req.body["id"],
+                    json!({
+                        "content": [{"type": "text", "text": TOOL_TEXT}],
+                        "_meta": {CALL_EVENTS_META_KEY: {"count": 1}},
+                    }),
+                );
+            }
+            mcp_reply(req)
+        });
+        let connection = connect(&http_config(&base, &[]), None).await.unwrap();
+        let (notifications, _receiver) = unbounded_channel();
+        let (events, _event_receiver) = unbounded_channel();
+        let route = RoutedToolCall {
+            metadata: CallMetadata {
+                session_id: None,
+                task_id: None,
+                output_mode: crate::tools::ToolOutputMode::Full,
+                planning: false,
+            },
+            call_id: Arc::from("outer"),
+            events: EventSender::new(events, 0),
+            notifications,
+        };
+
+        let result = timeout(
+            TIMEOUT,
+            connection.call_tool_with_route("echo", &json!({}), route),
+        )
+        .await
+        .expect("post-response drain is bounded");
+        let Err(McpError::InvalidReply { reason, .. }) = result else {
+            panic!("an overclaim must be an invalid reply: {result:?}");
+        };
+        assert!(reason.contains("declared 1 events"), "{reason}");
+        connection.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_closed_notification_receiver_wakes_the_post_response_drain() {
+        let hub = Arc::new(NotificationHub::default());
+        let (events, receiver) = mpsc::unbounded_channel();
+        let route = hub.subscribe(Arc::from("route"), Arc::from("outer"), events);
+        drop(receiver);
+        hub.route_output(output_notification(
+            "route",
+            0,
+            "accepted-but-undeliverable",
+        ));
+
+        let error = route.drained(2, || false).await.unwrap_err();
+        assert!(matches!(
+            error,
+            NotificationDrain::Closed {
+                expected: 2,
+                received: 1
+            }
+        ));
+    }
+
+    #[tokio::test]
     async fn dropped_call_sends_cancelled_to_the_server() {
         let (entered_tx, mut entered_rx) = unbounded_channel();
         let (cancelled_tx, mut cancelled_rx) = unbounded_channel();
@@ -1893,6 +3009,345 @@ mod tests {
         };
         assert_eq!(u128::from(timeout_ms), LISTING_TIMEOUT.as_millis());
         drop(release_tx);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn one_connection_separates_concurrent_calls_with_the_same_display_id() {
+        use crate::mcp::executor::{ToolEventCount, result_meta};
+        use rmcp::model::{
+            CallToolResponse, CallToolResult, ServerCapabilities, ServerConfig as RmcpServerConfig,
+        };
+        use rmcp::service::RequestContext;
+        use rmcp::{RoleServer, ServerHandler};
+
+        #[derive(Clone)]
+        struct DuplicateServer {
+            gates: Arc<[Notify; 2]>,
+        }
+        impl ServerHandler for DuplicateServer {
+            fn get_info(&self) -> RmcpServerConfig {
+                RmcpServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            }
+
+            async fn call_tool(
+                &self,
+                request: CallToolRequestParams,
+                context: RequestContext<RoleServer>,
+            ) -> Result<CallToolResponse, ErrorData> {
+                let index = request.arguments.as_ref().unwrap()["index"]
+                    .as_u64()
+                    .unwrap() as usize;
+                let route = context.meta.0.0[CALL_ROUTE_META_KEY]
+                    .as_str()
+                    .expect("independent route")
+                    .to_owned();
+                let notification = CustomNotification::new(
+                    TOOL_OUTPUT_NOTIFICATION_METHOD,
+                    serde_json::to_value(ToolOutputParams {
+                        id: format!("executor-presentation-{index}"),
+                        route,
+                        sequence: 0,
+                        content: format!("content-{index}"),
+                    })
+                    .ok(),
+                );
+                context
+                    .peer
+                    .send_notification(rmcp::model::ServerNotification::CustomNotification(
+                        notification,
+                    ))
+                    .await
+                    .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+                self.gates[index].notified().await;
+                let mut result =
+                    CallToolResult::success(vec![ContentBlock::text(format!("result-{index}"))]);
+                result.meta =
+                    Some(result_meta(CALL_EVENTS_META_KEY, ToolEventCount { count: 1 }).unwrap());
+                Ok(CallToolResponse::Complete(result))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket_path = dir.path().join("maki-duplicates.sock");
+        let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+        let gates = Arc::new([Notify::new(), Notify::new()]);
+        let server_gates = Arc::clone(&gates);
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let service = rmcp::serve_server(
+                DuplicateServer {
+                    gates: server_gates,
+                },
+                stream,
+            )
+            .await
+            .unwrap();
+            let _ = service.waiting().await;
+        });
+        let connection = Arc::new(
+            connect(
+                &ServerConfig {
+                    name: EXECUTOR_SERVER_NAME.into(),
+                    timeout: Duration::from_secs(5),
+                    startup_timeout: Duration::from_secs(5),
+                    always_load: true,
+                    transport: Transport::Socket { path: socket_path },
+                },
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+        let session = crate::mcp::test_support::executor_session_with_transport(
+            &[("echo", "")],
+            Arc::clone(&connection) as Arc<dyn McpTransport>,
+        );
+        let mut calls = Vec::new();
+        let mut receivers = Vec::new();
+        for index in 0..2 {
+            let (notifications, receiver) = unbounded_channel();
+            let (events, _event_receiver) = unbounded_channel();
+            let session = session.clone();
+            calls.push(tokio::spawn(async move {
+                session
+                    .call_routed_tool(
+                        "echo",
+                        &json!({"index": index}),
+                        RoutedToolCall {
+                            metadata: CallMetadata {
+                                session_id: Some("session".into()),
+                                task_id: Some("task".into()),
+                                output_mode: crate::tools::ToolOutputMode::Full,
+                                planning: false,
+                            },
+                            call_id: Arc::from("shared-display"),
+                            events: EventSender::new(events, 0),
+                            notifications,
+                        },
+                    )
+                    .await
+            }));
+            receivers.push(receiver);
+        }
+        for (index, receiver) in receivers.iter_mut().enumerate() {
+            assert!(matches!(
+                timeout(TIMEOUT, receiver.recv()).await.unwrap(),
+                Some(ToolNotification::Output(content)) if content == format!("content-{index}")
+            ));
+        }
+
+        gates[1].notify_one();
+        assert_eq!(
+            calls.pop().unwrap().await.unwrap().unwrap().text,
+            "result-1"
+        );
+        assert!(!calls[0].is_finished());
+        gates[0].notify_one();
+        assert_eq!(
+            calls.pop().unwrap().await.unwrap().unwrap().text,
+            "result-0"
+        );
+        assert!(connection.notifications.calls.lock().unwrap().is_empty());
+
+        connection.shutdown().await;
+        timeout(TIMEOUT, server).await.unwrap().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn malformed_custom_logs_warn_once_without_killing_future_notifications() {
+        use rmcp::model::{ServerCapabilities, ServerConfig as RmcpServerConfig};
+        use rmcp::{Peer, RoleServer, ServerHandler};
+
+        #[derive(Clone, Default)]
+        struct GriefServer;
+        impl ServerHandler for GriefServer {
+            fn get_info(&self) -> RmcpServerConfig {
+                RmcpServerConfig::new(ServerCapabilities::default())
+            }
+        }
+
+        async fn send(peer: &Peer<RoleServer>, params: Option<Value>) {
+            peer.send_notification(rmcp::model::ServerNotification::CustomNotification(
+                CustomNotification::new(LOG_NOTIFICATION_METHOD, params),
+            ))
+            .await
+            .unwrap();
+        }
+
+        let capture = WarningCapture::default();
+        let _default = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .json()
+                .with_max_level(tracing::Level::INFO)
+                .with_writer(capture.clone())
+                .finish(),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let socket_path = dir.path().join("maki-log-grief.sock");
+        let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+        let (peer_tx, peer_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let service = rmcp::serve_server(GriefServer, stream).await.unwrap();
+            peer_tx.send(service.peer().clone()).unwrap();
+            let _ = service.waiting().await;
+        });
+        let connection = connect(
+            &ServerConfig {
+                name: "socket-test".into(),
+                timeout: TIMEOUT,
+                startup_timeout: TIMEOUT,
+                always_load: true,
+                transport: Transport::Socket { path: socket_path },
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let peer = peer_rx.await.unwrap();
+        let hub = connection.notification_hub();
+        let mut logs = hub.watch_logs();
+        for params in [
+            None,
+            Some(json!({"line": "retired string protocol"})),
+            Some(json!({"record": {"message": "extra field"}, "extra": true})),
+        ] {
+            send(&peer, params).await;
+        }
+        send(
+            &peer,
+            Some(json!({"record": {"fields": {"message": "valid after grief"}}})),
+        )
+        .await;
+        assert_eq!(
+            logs.recv().await,
+            Some(json!({"fields": {"message": "valid after grief"}}))
+        );
+        send(&peer, Some(json!({"record": null, "extra": false}))).await;
+        send(
+            &peer,
+            Some(json!({"record": {"fields": {"message": "still alive"}}})),
+        )
+        .await;
+        assert_eq!(
+            logs.recv().await,
+            Some(json!({"fields": {"message": "still alive"}}))
+        );
+        hub.wait_for_invalid_logs(4).await;
+        assert!(logs.try_recv().is_err());
+
+        let text = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        let warnings = text
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|record| {
+                record["fields"]["message"] == "discarding malformed executor log notification"
+            })
+            .count();
+        assert_eq!(warnings, 1, "{text}");
+        connection.shutdown().await;
+        server.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ordinary_routed_calls_receive_native_rmcp_progress() {
+        use rmcp::model::{
+            CallToolResponse, CallToolResult, ServerCapabilities, ServerConfig as RmcpServerConfig,
+        };
+        use rmcp::service::RequestContext;
+        use rmcp::{RoleServer, ServerHandler};
+
+        #[derive(Clone, Default)]
+        struct ProgressServer;
+        impl ServerHandler for ProgressServer {
+            fn get_info(&self) -> RmcpServerConfig {
+                RmcpServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            }
+
+            async fn call_tool(
+                &self,
+                _request: CallToolRequestParams,
+                context: RequestContext<RoleServer>,
+            ) -> Result<CallToolResponse, ErrorData> {
+                assert!(CallMetadata::from_meta(&context.meta).unwrap().is_none());
+                assert!(!context.meta.0.0.contains_key(CALL_ROUTE_META_KEY));
+                let token = context
+                    .meta
+                    .get_progress_token()
+                    .expect("rmcp assigned a token");
+                context
+                    .peer
+                    .notify_progress(
+                        ProgressNotificationParam::new(token, 1.0)
+                            .with_total(2.0)
+                            .with_message("full ordinary progress"),
+                    )
+                    .await
+                    .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+                Ok(CallToolResponse::Complete(CallToolResult::success(vec![
+                    ContentBlock::text("finished"),
+                ])))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket_path = dir.path().join("maki-progress.sock");
+        let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let service = rmcp::serve_server(ProgressServer, stream).await.unwrap();
+            let _ = service.waiting().await;
+        });
+        let connection = Arc::new(
+            connect(
+                &ServerConfig {
+                    name: "socket-test".into(),
+                    timeout: Duration::from_secs(5),
+                    startup_timeout: Duration::from_secs(5),
+                    always_load: true,
+                    transport: Transport::Socket { path: socket_path },
+                },
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+        let session = crate::mcp::test_support::session_with_transport(
+            &[("socket-test.progress", "")],
+            Arc::clone(&connection) as Arc<dyn McpTransport>,
+        );
+        let (notifications, mut notification_rx) = unbounded_channel();
+        let (events, _event_receiver) = unbounded_channel();
+        let output = session
+            .call_routed_tool(
+                "socket-test.progress",
+                &json!({}),
+                RoutedToolCall {
+                    metadata: CallMetadata {
+                        session_id: None,
+                        task_id: None,
+                        output_mode: crate::tools::ToolOutputMode::Full,
+                        planning: false,
+                    },
+                    call_id: Arc::from("ordinary-outer"),
+                    events: EventSender::new(events, 0),
+                    notifications,
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(output.text, "finished");
+        assert!(matches!(
+            timeout(TIMEOUT, notification_rx.recv()).await.unwrap(),
+            Some(ToolNotification::Output(content)) if content == "full ordinary progress"
+        ));
+        assert!(notification_rx.try_recv().is_err());
+        connection.shutdown().await;
+        timeout(TIMEOUT, server).await.unwrap().unwrap();
     }
 
     #[cfg(unix)]

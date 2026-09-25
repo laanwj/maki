@@ -124,6 +124,10 @@ pub struct Cli {
     #[arg(long, value_enum, default_value_t = InputFormat::Text)]
     pub input_format: InputFormat,
 
+    /// Connect agent workspace tools to an executor at this Unix socket
+    #[arg(long, value_name = "PATH")]
+    pub executor_socket: Option<PathBuf>,
+
     /// Skip loading custom commands from .maki/commands, .claude/commands, etc.
     #[arg(long)]
     pub no_commands: bool,
@@ -328,7 +332,7 @@ impl Cli {
     /// `--verbose` stay out, because Claude Code wrappers pass them on every
     /// path. `every_visible_flag_is_placed` makes each new flag pick a side,
     /// and the matrix in `site/docs/content/cli/_index.md` is a copy by hand.
-    fn scoped_flags(&self) -> [ScopedFlag; 6] {
+    fn scoped_flags(&self) -> [ScopedFlag; 7] {
         let host_prompt = self.host_prompt();
         [
             ScopedFlag {
@@ -360,6 +364,11 @@ impl Cli {
                 name: "image",
                 set: !self.images.is_empty(),
                 paths: &[RunPath::Print],
+            },
+            ScopedFlag {
+                name: "executor-socket",
+                set: self.executor_socket.is_some(),
+                paths: &[RunPath::Tui, RunPath::Print, RunPath::Sdk, RunPath::Acp],
             },
         ]
     }

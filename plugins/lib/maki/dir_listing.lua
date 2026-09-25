@@ -39,10 +39,14 @@ function M.list(path, ctx)
   }
 end
 
-function M.view(text, ctx)
+function M.opts(ctx)
   local tol = ctx:tool_output_lines()
+  return { max_lines = (tol and tol.read) or DEFAULT_MAX_LINES, keep = "head" }
+end
+
+function M.view(text, ctx)
   local buf = maki.ui.buf()
-  local view = ToolView.new(buf, { max_lines = (tol and tol.read) or DEFAULT_MAX_LINES, keep = "head" })
+  local view = ToolView.new(buf, M.opts(ctx))
   view:append_text(text)
   view:finish()
   buf:on("click", function()

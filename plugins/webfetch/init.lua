@@ -29,6 +29,7 @@ local ACCEPT_HEADERS = {
 local truncate = require("maki.truncate")
 local ToolView = require("maki.tool_view")
 local output_limits = require("maki.output_limits")
+local webfetch_view = require("webfetch_view")
 
 local opts = maki.api.register_options(output_limits.extend({
   max_response_bytes = {
@@ -43,9 +44,18 @@ local opts = maki.api.register_options(output_limits.extend({
   },
 }))
 
-local function web_view_opts(ctx)
-  local tol = ctx:tool_output_lines()
-  return { max_lines = (tol and tol.web) or 3, keep = "head" }
+local DESCRIPTION = [[Fetch a URL and return its contents.
+
+- Supports markdown (default), text, or html output formats.
+- markdown and text keep only the page's <main> element when it has one, so navigation and footer links need html.
+- HTTP URLs are auto-upgraded to HTTPS.
+- Max response size is 5MB, max timeout is 120s.
+- Best used inside code_execution with some truncation / filter to avoid context bloat.]]
+
+-- Only the executor side of a split reaches its host's private networks.
+if maki.fn.has("executor") == 1 then
+  DESCRIPTION = DESCRIPTION
+    .. "\n- Local network URLs (loopback, LAN, e.g. http://localhost:3000) are reachable; plain http:// is kept for them."
 end
 
 local function is_prose(content_type: string): boolean
@@ -163,13 +173,7 @@ end
 maki.api.register_tool({
   name = "webfetch",
   kind = "fetch",
-  description = [[Fetch a URL and return its contents.
-
-- Supports markdown (default), text, or html output formats.
-- markdown and text keep only the page's <main> element when it has one, so navigation and footer links need html.
-- HTTP URLs are auto-upgraded to HTTPS.
-- Max response size is 5MB, max timeout is 120s.
-- Best used inside code_execution with some truncation / filter to avoid context bloat.]],
+  description = DESCRIPTION,
 
   schema = {
     type = "object",
@@ -182,16 +186,10 @@ maki.api.register_tool({
   permission = "net",
   permission_scopes = "url",
 
-  header = function(input)
-    local fmt = input.format
-    if fmt and fmt ~= DEFAULT_FORMAT then
-      return input.url .. " [" .. fmt .. "]"
-    end
-    return input.url
-  end,
+  header = webfetch_view.header,
 
   restore = function(_input, output, _is_error, ctx)
-    return ToolView.restore(output, web_view_opts(ctx))
+    return webfetch_view.restore(output, ctx)
   end,
 
   handler = function(input, ctx)
@@ -258,7 +256,7 @@ maki.api.register_tool({
 
     return {
       llm_output = llm_output,
-      body = ToolView.restore(body, web_view_opts(ctx)),
+      body = ToolView.restore(body, webfetch_view.view_opts(ctx)),
     }
   end,
 })

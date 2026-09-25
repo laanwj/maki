@@ -1,6 +1,6 @@
 local ToolView = require("maki.tool_view")
-local shorten_path = require("maki.shorten_path")
 local output_limits = require("maki.output_limits")
+local read_view = require("read_view")
 
 local HIGHLIGHT_CONTEXT_LINES = 200
 local CUT_NOTE = "\n\nLines cut at %d bytes, the `...` at their end is not in the file: %s"
@@ -33,27 +33,6 @@ local opts = maki.api.register_options({
   max_output_lines = output_limits.specs.max_output_lines,
 })
 
-local function read_view_opts(ctx)
-  local tol = ctx:tool_output_lines()
-  return { max_lines = (tol and tol.read) or 0, keep = "head" }
-end
-
-local function apply_highlights(view, lines, ext, prefix)
-  local opts = prefix and { prefix = prefix } or nil
-  local highlighted = maki.ui.highlight(table.concat(lines, "\n"), ext, opts)
-  if not highlighted then
-    return
-  end
-  for i, hl_spans in ipairs(highlighted) do
-    local plain = view.all_lines[i]
-    if not plain then
-      break
-    end
-    view:update_line(i, { plain[1], table.unpack(hl_spans) })
-  end
-  view:flush()
-end
-
 -- We also read some lines above `start`, so the highlighter knows when the
 -- window opens inside a block comment or a string. Everything comes from one
 -- `read_lines` call, so the window, its context and the total always agree.
@@ -84,42 +63,6 @@ local function read_window(path, start, limit, count, ctx, max_line_bytes)
     total = page.total,
     context = table.concat(lines, "\n", 1, math.min(context_len, #lines)),
   }
-end
-
-local function build_file_view(lines, start_line, total_lines, path, ctx, prefix)
-  local buf = maki.ui.buf()
-  local view = ToolView.new(buf, read_view_opts(ctx))
-  local nr_fmt = ToolView.line_nr_fmt(start_line + #lines - 1) .. " "
-
-  for i, line in ipairs(lines) do
-    view:append({ { string.format(nr_fmt, start_line + i - 1), "line_nr" }, { line } })
-  end
-
-  local trunc_start = start_line + #lines
-  if trunc_start <= total_lines then
-    view:append({
-      {
-        string.format(
-          "... Truncated %d lines. Use offset=%d to read further.",
-          total_lines - trunc_start + 1,
-          trunc_start
-        ),
-        "dim",
-      },
-    })
-  end
-
-  view:finish()
-
-  local ext = path:match("%.([^%.]+)$") or ""
-  maki.async.run(function()
-    apply_highlights(view, lines, ext, prefix)
-  end)
-
-  buf:on("click", function()
-    view:toggle()
-  end)
-  return buf
 end
 
 -- A negative offset counts back from the last line, so the file is counted
@@ -222,7 +165,7 @@ local function read_file(path, offset, limit, ctx)
 
   return {
     llm_output = llm_output,
-    body = build_file_view(lines, start, total_lines, path, ctx, window.context),
+    body = read_view.build_file_view(lines, start, total_lines, path, ctx, window.context),
     annotation = annotation,
   }
 end
@@ -260,38 +203,15 @@ maki.api.register_tool({
     },
   },
 
-  header = function(input)
-    local buf = maki.ui.buf()
-    local s = shorten_path(input.path or "")
-    local start = input.offset or 1
-    if start > 0 and input.limit and input.limit > 0 then
-      s = s .. ":" .. start .. "-" .. (start + input.limit - 1)
-    else
-      s = s .. ":" .. start
-    end
-    buf:line({ { s, "path" } })
-    return buf
-  end,
+  header = read_view.header,
 
   restore = function(input, output, is_error, ctx)
     if is_error then
       return nil
     end
-    local lines, start_line, total_lines = {}, nil, nil
-    for _, raw in ipairs(maki.split(output, "\n")) do
-      local nr, text = raw:match("^%s*(%d+): (.*)$")
-      if nr then
-        start_line = start_line or tonumber(nr)
-        lines[#lines + 1] = text
-      else
-        local trunc_end = raw:match("Truncated lines: %d+%-(%d+)")
-        if trunc_end then
-          total_lines = tonumber(trunc_end)
-        end
-      end
-    end
+    local lines, start_line, total_lines = read_view.parse_output(output)
     if #lines == 0 then
-      return ToolView.restore(output, read_view_opts(ctx))
+      return ToolView.restore(output, read_view.view_opts(ctx))
     end
     start_line = start_line or 1
     total_lines = total_lines or (start_line + #lines - 1)
@@ -301,7 +221,7 @@ maki.api.register_tool({
     -- colour the window differently than the live call did. Restore runs on
     -- every load and re-render, so read just those lines and not a whole log.
     local above = start_line > 1 and read_window(path, start_line, 0, false, ctx)
-    return build_file_view(lines, start_line, total_lines, path, ctx, above and above.context)
+    return read_view.build_file_view(lines, start_line, total_lines, path, ctx, above and above.context)
   end,
 
   handler = function(input, ctx)

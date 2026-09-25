@@ -41,6 +41,8 @@ local SOURCE_WAIT_MS = 1000
 -- The user pressed Enter on a row and got nothing. Saying so beats leaving
 -- them looking at a popup that did not answer the key it advertised.
 local EDIT_REFUSED = "completion: the path was not inserted: "
+local FILE_FAILED = "completion: file resource list failed: "
+local last_file_error = nil
 
 -- `{ win, buf, sel, view }`. A view is what one refresh drew: the input
 -- snapshot, the mention, the rows, and what is still on its way. Every row
@@ -112,6 +114,7 @@ function M.close()
   local closing = popup
   popup = nil
   cwd = nil
+  last_file_error = nil
   generation = generation + 1
   if not closing then
     return
@@ -568,12 +571,19 @@ function M.refresh(st)
   -- with its own file picker, and only `limit` paths come back. A nil answer
   -- is a newer keystroke cancelling this call, which is how most refreshes
   -- end while the user types.
-  local found = maki.fs.fuzzy_files({ query = query, limit = opts.max_items, path = root, highlights = true })
+  local found, rank_error =
+    maki.fs.fuzzy_files({ query = query, limit = opts.max_items, path = root, highlights = true })
   if stale() then
     return
   end
   view.ranking = false
   if not found then
+    view.walking = false
+    unwatch()
+    if rank_error and last_file_error ~= rank_error then
+      last_file_error = rank_error
+      maki.ui.flash(FILE_FAILED .. rank_error)
+    end
     -- A ranking that failed adds no files, so a view the sources already
     -- painted stops holding Enter for them.
     if popup and popup.view == view then
@@ -581,6 +591,7 @@ function M.refresh(st)
     end
     return
   end
+  last_file_error = nil
   view.files = ranked_for(Sources.file_rows(found.items), st)
   -- A walk that crashed or hit the host's ceiling has ended, so what is on
   -- screen is all there is going to be and saying `scanning…` would be a lie.

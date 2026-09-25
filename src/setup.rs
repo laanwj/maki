@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::fmt::{self, Display};
 use std::io::{self, Write};
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, RwLock};
 
 use color_eyre::Result;
 use color_eyre::eyre::{Context, bail, eyre};
@@ -13,9 +13,10 @@ use maki_providers::provider::provider_for_slug;
 use maki_providers::spec::ProviderRegistry;
 use maki_providers::{AgentError, Timeouts, custom, plugin};
 use maki_storage::StateDir;
-use maki_storage::log::RotatingFileWriter;
+use maki_storage::log::{LogSink, RotatingFileWriter};
 use maki_storage::model::{read_model, read_thinking};
 use serde_json::Value;
+use tokio::sync::mpsc;
 use tracing::{Event, Subscriber};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::LevelFilter;
@@ -232,7 +233,7 @@ pub fn report_session_start(start_type: &'static str, session_id: Option<impl Di
 /// the poison, so a single panic raised while a line was being written turned
 /// every later log call into a panic of its own. Taking the guard back out of
 /// the poison keeps a wounded process writing its own post mortem.
-struct SharedWriter(Mutex<RotatingFileWriter>);
+struct SharedWriter(Arc<Mutex<RotatingFileWriter>>);
 
 struct SharedGuard<'a>(MutexGuard<'a, RotatingFileWriter>);
 
@@ -262,7 +263,7 @@ impl<'a> MakeWriter<'a> for SharedWriter {
 /// read it, and a value that names a level decides ours, but a value that only
 /// lists other people's targets gets our level added underneath, so a foreign
 /// variable can add to our logs and never take them away.
-fn log_filter() -> EnvFilter {
+pub(crate) fn log_filter() -> EnvFilter {
     let read = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
     build_log_filter(read(LOG_ENV).as_deref(), read(LOG_ENV_SHARED).as_deref())
 }
@@ -296,9 +297,27 @@ fn sets_a_level(value: &str) -> bool {
         .any(|part| !part.is_empty() && part.parse::<LevelFilter>().is_ok())
 }
 
+#[derive(Clone, Default)]
+struct SharedProject(Arc<RwLock<Value>>);
+
+impl SharedProject {
+    fn set(&self, project: &Path) {
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) =
+            Value::String(project.to_string_lossy().into_owned());
+    }
+
+    fn get(&self) -> Value {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+static LOG_PROJECT: LazyLock<SharedProject> = LazyLock::new(SharedProject::default);
+
 struct ProjectJson<E> {
     inner: E,
-    project: Value,
 }
 
 impl<S, N, E> FormatEvent<S, N> for ProjectJson<E>
@@ -319,39 +338,165 @@ where
         // Keep the JSON formatter's fields and spans verbatim instead of
         // parsing and serializing every event a second time.
         let fields = line.strip_prefix('{').ok_or(fmt::Error)?;
-        write!(writer, "{{\"project\":{},{}", self.project, fields)
+        write!(writer, "{{\"project\":{},{}", LOG_PROJECT.get(), fields)
     }
 }
 
 /// Logging is the first thing to set up and the last thing allowed to stop the
 /// program, but a failure here used to be swallowed whole, so an unwritable log
 /// dir looked exactly like an idle one: no logs, no reason, no clue.
-pub fn init_logging(storage_config: &maki_config::StorageConfig, project: &Path) {
+pub fn init_logging(
+    storage_config: &maki_config::StorageConfig,
+    project: &Path,
+) -> Option<LogSink> {
     let writer =
         match RotatingFileWriter::new(storage_config.max_log_bytes, storage_config.max_log_files) {
             Ok(writer) => writer,
             Err(error) => {
                 eprintln!("maki: logging disabled, cannot open the log file: {error}");
-                return;
+                return None;
             }
         };
+    LOG_PROJECT.set(project);
+    let shared = Arc::new(Mutex::new(writer));
     tracing_subscriber::fmt()
         .json()
-        // The config belongs to the launch project even after `/cd`. Binding
-        // it here also covers worker threads without carrying a span to each.
-        .map_event_format(|inner| ProjectJson {
-            inner,
-            project: project.to_string_lossy().into_owned().into(),
-        })
+        .map_event_format(|inner| ProjectJson { inner })
         .with_env_filter(log_filter())
-        .with_writer(SharedWriter(Mutex::new(writer)))
+        .with_writer(SharedWriter(Arc::clone(&shared)))
         .init();
+    Some(LogSink::new(shared))
+}
+
+pub fn retarget_logging(
+    current: Option<&LogSink>,
+    storage_config: &maki_config::StorageConfig,
+    project: &Path,
+) -> Option<LogSink> {
+    let sink = current?.clone();
+    match RotatingFileWriter::new(storage_config.max_log_bytes, storage_config.max_log_files) {
+        Ok(writer) => sink.replace(writer),
+        Err(error) => eprintln!("maki: cannot reopen the log file: {error}"),
+    }
+    LOG_PROJECT.set(project);
+    Some(sink)
+}
+
+#[derive(Default)]
+struct RemoteAccounting {
+    dropped: u64,
+}
+
+struct RemoteWriter {
+    sender: mpsc::Sender<Value>,
+    accounting: Arc<Mutex<RemoteAccounting>>,
+}
+
+struct RemoteLine {
+    sender: mpsc::Sender<Value>,
+    accounting: Arc<Mutex<RemoteAccounting>>,
+    buf: Vec<u8>,
+}
+
+pub(crate) fn init_remote_logging(sender: mpsc::Sender<Value>) -> Result<()> {
+    tracing::subscriber::set_global_default(remote_logging_subscriber(sender))
+        .map_err(|error| eyre!("install executor structured logging: {error}"))
+}
+
+pub(crate) fn remote_logging_subscriber(
+    sender: mpsc::Sender<Value>,
+) -> impl Subscriber + Send + Sync + 'static {
+    tracing_subscriber::fmt()
+        .json()
+        .with_env_filter(log_filter())
+        .with_writer(RemoteWriter {
+            sender,
+            accounting: Arc::new(Mutex::new(RemoteAccounting::default())),
+        })
+        .finish()
+}
+
+impl<'a> MakeWriter<'a> for RemoteWriter {
+    type Writer = RemoteLine;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        RemoteLine {
+            sender: self.sender.clone(),
+            accounting: Arc::clone(&self.accounting),
+            buf: Vec::new(),
+        }
+    }
+}
+
+impl Write for RemoteLine {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.buf.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl RemoteLine {
+    fn send(&self, record: Value) {
+        let mut accounting = self
+            .accounting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if accounting.dropped > 0
+            && self
+                .sender
+                .try_send(dropped_summary(accounting.dropped))
+                .is_ok()
+        {
+            accounting.dropped = 0;
+        }
+        if self.sender.try_send(record).is_err() {
+            accounting.dropped = accounting.dropped.saturating_add(1);
+        }
+    }
+}
+
+impl Drop for RemoteLine {
+    fn drop(&mut self) {
+        let mut bytes = std::mem::take(&mut self.buf);
+        if bytes.last() == Some(&b'\n') {
+            bytes.pop();
+        }
+        if bytes.is_empty() {
+            return;
+        }
+        match serde_json::from_slice(&bytes) {
+            Ok(record @ Value::Object(_)) => self.send(record),
+            Ok(_) | Err(_) => {
+                let mut accounting = self
+                    .accounting
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                accounting.dropped = accounting.dropped.saturating_add(1);
+            }
+        }
+    }
+}
+
+fn dropped_summary(count: u64) -> Value {
+    serde_json::json!({
+        "timestamp": jiff::Timestamp::now().to_string(),
+        "level": "WARN",
+        "fields": {
+            "message": format!("dropped {count} executor log records while the queue was unavailable"),
+            "dropped": count,
+        },
+        "target": "maki::remote_log",
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use std::io::{Read, Seek};
-    use std::sync::Arc;
+    use std::io::{Read, Seek, Write};
+    use std::sync::{Arc, Mutex, PoisonError};
     use std::thread;
 
     use maki_config::{ModelPolicy, ProviderConfig};
@@ -360,7 +505,10 @@ mod tests {
     use serde_json::Value;
     use test_case::test_case;
 
-    use super::{DEFAULT_LOG_LEVEL, ProjectJson, build_log_filter, resolve_model};
+    use super::{
+        DEFAULT_LOG_LEVEL, LOG_PROJECT, ProjectJson, RemoteAccounting, RemoteLine, SharedWriter,
+        build_log_filter, remote_logging_subscriber, resolve_model,
+    };
 
     const FOREIGN: &str = "other_crate=debug";
     const FOREIGN_EMPTY_PIECES: &str = ",other_crate=debug,,";
@@ -393,13 +541,11 @@ mod tests {
 
     #[test]
     fn project_tags_span_scoped_and_unscoped_worker_logs() {
+        LOG_PROJECT.set(std::path::Path::new(PROJECT));
         let output = Arc::new(tempfile::tempfile().unwrap());
         let subscriber = tracing_subscriber::fmt()
             .json()
-            .map_event_format(|inner| ProjectJson {
-                inner,
-                project: PROJECT.into(),
-            })
+            .map_event_format(|inner| ProjectJson { inner })
             .with_writer(Arc::clone(&output))
             .finish();
         let dispatch = tracing::Dispatch::new(subscriber);
@@ -466,5 +612,143 @@ mod tests {
         let rendered = build_log_filter(None, Some(FOREIGN)).to_string();
         assert!(rendered.contains(FOREIGN), "{FOREIGN} was dropped");
         assert!(rendered.contains(&DEFAULT_LOG_LEVEL.to_string()));
+    }
+
+    #[test]
+    fn remote_logging_preserves_typed_records_without_a_line_wrapper() {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(2);
+        let _default = tracing::subscriber::set_default(remote_logging_subscriber(sender));
+        tracing::info!(accepted = true, answer = 42, "complete structured record");
+
+        let record = receiver.try_recv().unwrap();
+        assert_eq!(record["level"], "INFO");
+        assert_eq!(record["fields"]["message"], "complete structured record");
+        assert_eq!(record["fields"]["accepted"], true);
+        assert_eq!(record["fields"]["answer"], 42);
+        assert!(record["timestamp"].is_string());
+        assert!(record.get("line").is_none());
+        assert!(record["fields"].is_object());
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn concurrent_queue_overflow_emits_one_exact_summary() {
+        const CAPACITY: usize = 1024;
+        const PRODUCERS: usize = 4;
+        const FILL_PER_PRODUCER: usize = CAPACITY / PRODUCERS;
+        const DROP_PER_PRODUCER: usize = 25;
+        const DROPPED: usize = PRODUCERS * DROP_PER_PRODUCER;
+
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(CAPACITY);
+        let dispatch = tracing::Dispatch::new(remote_logging_subscriber(sender));
+        for count in [FILL_PER_PRODUCER, DROP_PER_PRODUCER] {
+            thread::scope(|scope| {
+                for producer in 0..PRODUCERS {
+                    let dispatch = &dispatch;
+                    scope.spawn(move || {
+                        tracing::dispatcher::with_default(dispatch, || {
+                            for sequence in 0..count {
+                                tracing::warn!(producer, sequence, "overflow probe");
+                            }
+                        });
+                    });
+                }
+            });
+        }
+
+        let retained = std::iter::from_fn(|| receiver.try_recv().ok()).count();
+        assert_eq!(retained, CAPACITY);
+        tracing::dispatcher::with_default(&dispatch, || {
+            tracing::warn!(after = true, "capacity returned");
+        });
+        let summary = receiver.try_recv().unwrap();
+        assert_eq!(summary["level"], "WARN");
+        assert_eq!(summary["fields"]["dropped"], DROPPED);
+        assert!(
+            summary["fields"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(&DROPPED.to_string())
+        );
+        assert!(summary["timestamp"].is_string());
+        let next = receiver.try_recv().unwrap();
+        assert_eq!(next["fields"]["message"], "capacity returned");
+        assert_eq!(next["fields"]["after"], true);
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn brain_and_executor_records_share_a_sink_without_changing_brain_origin() {
+        use maki_providers::test_support::isolated_home;
+        use maki_storage::log::{LogSink, RotatingFileWriter};
+
+        let _home = isolated_home();
+        LOG_PROJECT.set(std::path::Path::new(PROJECT));
+        let shared = Arc::new(Mutex::new(RotatingFileWriter::new(1024 * 1024, 3).unwrap()));
+        let sink = LogSink::new(Arc::clone(&shared));
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .map_event_format(|inner| ProjectJson { inner })
+            .with_writer(SharedWriter(shared))
+            .finish();
+        let _default = tracing::subscriber::set_default(subscriber);
+        tracing::info!(local = true, "brain record");
+        let mut malformed_warned = false;
+        maki_ui::write_executor_log(
+            &sink,
+            serde_json::json!({"fields": {"message": "executor record", "answer": 42}}),
+            &mut malformed_warned,
+        );
+
+        let records: Vec<Value> =
+            std::fs::read_to_string(maki_storage::paths::logs_dir().unwrap().join("maki.log"))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0]["fields"]["local"], true);
+        assert!(records[0].get("origin").is_none());
+        assert_eq!(records[0]["project"], PROJECT);
+        assert_eq!(records[1]["origin"], "executor");
+        assert_eq!(records[1]["fields"]["answer"], 42);
+    }
+
+    #[test]
+    fn a_closed_queue_or_invalid_formatter_output_is_counted_without_panicking() {
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        drop(receiver);
+        let accounting = Arc::new(Mutex::new(RemoteAccounting::default()));
+        let mut line = RemoteLine {
+            sender,
+            accounting: Arc::clone(&accounting),
+            buf: br#"{"fields":{"message":"closed"}}"#.to_vec(),
+        };
+        line.buf.push(b'\n');
+        line.flush().unwrap();
+        drop(line);
+        assert_eq!(
+            accounting
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .dropped,
+            1
+        );
+
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        let invalid = RemoteLine {
+            sender,
+            accounting: Arc::clone(&accounting),
+            buf: b"{not complete}\n".to_vec(),
+        };
+        drop(invalid);
+        assert!(receiver.try_recv().is_err());
+        assert_eq!(
+            accounting
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .dropped,
+            2
+        );
     }
 }

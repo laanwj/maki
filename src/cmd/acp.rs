@@ -1,10 +1,12 @@
 use std::env;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use color_eyre::Result;
-use color_eyre::eyre::Context;
+use color_eyre::eyre::{Context, bail};
 
 use maki_acp::ProjectStack;
+use maki_agent::mcp;
 use maki_agent::tools::ToolRegistry;
 use maki_config::project::{self, ProjectDecision, TrustAnswer, TrustMode, policy_grant};
 use maki_config::{Config, load_env_files};
@@ -15,6 +17,20 @@ use crate::cli::Cli;
 use crate::interrupt::Interrupt;
 use crate::provider_scripts;
 use crate::setup;
+
+const ACP_SPLIT_UNSUPPORTED: &str = "ACP does not support brain/executor split mode; unset --executor-socket/MAKI_EXECUTOR_SOCKET or disable [mcp.executor]";
+
+fn reject_split(
+    cwd: &Path,
+    project_config: &maki_config::ProjectConfig,
+    override_path: Option<PathBuf>,
+) -> Result<()> {
+    let (mut config, _) = mcp::config::load_config(cwd, project_config.clone());
+    if mcp::config::prepare_executor_socket(&mut config, override_path)?.is_some() {
+        bail!(ACP_SPLIT_UNSUPPORTED);
+    }
+    Ok(())
+}
 
 async fn load_stack(
     cli: &Cli,
@@ -69,6 +85,11 @@ pub async fn run(
     let launch_dir = cwd.canonicalize().unwrap_or_else(|_| cwd.clone());
     let mut trust = project::resolve(&storage, &cwd, trust_mode);
     load_env_files(&trust.project_config);
+    reject_split(
+        &cwd,
+        &trust.project_config,
+        mcp::config::executor_socket_override_from_env(cli.executor_socket.clone()),
+    )?;
 
     let (mut plugin_host, mut config, mut warnings) = load_stack(cli, &trust).await?;
 
@@ -84,6 +105,16 @@ pub async fn run(
         load_env_files(&trust.project_config);
         (plugin_host, config, warnings) = load_stack(cli, &trust).await?;
     }
+    if let Err(error) = reject_split(
+        &cwd,
+        &trust.project_config,
+        mcp::config::executor_socket_override_from_env(cli.executor_socket.clone()),
+    ) {
+        plugin_host.begin_shutdown();
+        ToolRegistry::global().clear_lua();
+        drop(plugin_host);
+        return Err(error);
+    }
     warnings.extend(provider_scripts::startup_warning());
     warnings.extend(legacy_notice);
     super::report_warnings(warnings);
@@ -95,7 +126,7 @@ pub async fn run(
     super::report_warnings(Vec::from_iter(warning));
     setup::remember_thinking(&mut config.session_defaults, &storage);
 
-    setup::init_logging(&config.storage, trust.project_config.config_root());
+    let _ = setup::init_logging(&config.storage, trust.project_config.config_root());
     setup::init_telemetry(&config.telemetry);
     setup::install_panic_log_hook();
     setup::warn_ignored_provider_fields();
@@ -134,4 +165,50 @@ pub async fn run(
     drop(plugin_host);
     interrupt.exit_if_caught();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+    use maki_providers::test_support::isolated_home;
+
+    use super::*;
+
+    #[test]
+    fn acp_rejects_cli_env_and_configured_split_declarations() {
+        let _home = isolated_home();
+        let cli = Cli::try_parse_from(["maki", "--executor-socket", "/tmp/acp-test.sock", "acp"])
+            .unwrap();
+        cli.check_run_path_flags().unwrap();
+        let project = maki_config::ProjectConfig::discover(_home.path());
+        assert!(
+            reject_split(_home.path(), &project, cli.executor_socket)
+                .unwrap_err()
+                .to_string()
+                .contains(ACP_SPLIT_UNSUPPORTED)
+        );
+
+        let config_dir = maki_storage::paths::config_dir().unwrap();
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let config_path = config_dir.join("mcp.toml");
+        std::fs::write(&config_path, "[mcp.executor]\npath = \"/tmp/acp.sock\"\n").unwrap();
+        assert!(reject_split(_home.path(), &project, None).is_err());
+
+        std::fs::write(
+            &config_path,
+            "[mcp.executor]\npath = \"/tmp/acp.sock\"\nenabled = false\n",
+        )
+        .unwrap();
+        reject_split(_home.path(), &project, None).unwrap();
+
+        std::fs::write(&config_path, "[mcp.executor]\ncommand = [\"child\"]\n").unwrap();
+        let error = reject_split(
+            _home.path(),
+            &project,
+            Some("/tmp/acp-override.sock".into()),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("must use a socket path"), "{error}");
+    }
 }

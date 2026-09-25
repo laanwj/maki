@@ -9,7 +9,7 @@ pub mod file_index;
 pub use file_index::{
     FILE_MATCH_CONFIG, FileIndex, FileMatch, FileQuery, FileReader, Ranked, WalkEnd,
     byte_highlights, cancel_walks, file_haystack, file_haystack_owned, file_index, file_pattern,
-    invalidate_for, on_walk_end, resolved_index,
+    invalidate_for, on_walk_end, rank_paths, resolved_index,
 };
 pub mod headless;
 pub mod live_session;

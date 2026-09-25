@@ -580,6 +580,22 @@ fn executable(_lua: &Lua, name: String) -> LuaResult<i32> {
     Ok(if found { 1 } else { 0 })
 }
 
+/// Report this plugin host's brain/executor placement. Single-process maki
+/// answers `brain = 1` and `split = 0`.
+///
+/// @param what string `"executor"`, `"brain"`, or `"split"`.
+/// @return (integer) 1 for a match, 0 otherwise.
+#[lua_fn]
+fn has(lua: &Lua, what: String) -> LuaResult<i32> {
+    let role = crate::role::current(lua);
+    Ok(match what.as_str() {
+        "executor" => i32::from(role == crate::role::HostRole::Executor),
+        "brain" => i32::from(role != crate::role::HostRole::Executor),
+        "split" => i32::from(role != crate::role::HostRole::SingleProcess),
+        _ => 0,
+    })
+}
+
 /// Read the viewport of the focused chat transcript, like Neovim's
 /// `vim.fn.winsaveview()`. The transcript is the only scrollable window
 /// maki has, so there is no window argument.
@@ -668,7 +684,7 @@ lua_table! {
         jobstart(perms, plugin, grants), jobstop(perms, plugin), jobforget(perms, plugin),
         jobwait(perms, plugin), jobinfo(perms, plugin), joblist(perms, plugin),
         jobattach(perms, plugin), jobfind(perms, plugin),
-        executable(perms),
+        executable(perms), has,
         winsaveview(tx), winrestview(tx), mode,
     ]
 }

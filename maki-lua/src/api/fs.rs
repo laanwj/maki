@@ -12,13 +12,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::UNIX_EPOCH;
 
 use maki_agent::tools::grep::{GrepParams, GrepResults, grep_count, grep_search};
-use maki_agent::{FileQuery, FileReader, Ranked};
+use maki_agent::{FileQuery, FileReader, Ranked, rank_paths};
 use maki_lua_macro::{lua_fn, lua_table};
 use mlua::{Buffer, Lua, Result as LuaResult, Table, Value};
 use tokio::task::spawn_blocking;
 use tracing::warn;
 
 use crate::agent_autocmd::HostEvent;
+use crate::api::mcp::ExecutorRoute;
 use crate::api::util::convert::{TableExt, bytes_arg};
 use crate::api::util::pair::{Pair, err_pair, pair, try_pair};
 use crate::loader::EventHandle;
@@ -1455,6 +1456,107 @@ pub(crate) fn publish_walks(handle: EventHandle) {
 /// itself, which is absent once a newer call has taken over.
 type RankedRoot = Result<(PathBuf, FileReader, Option<Ranked>), String>;
 
+fn ranked_table(
+    lua: &Lua,
+    found: &Ranked,
+    root: Option<String>,
+    highlights: bool,
+) -> LuaResult<Pair<Table>> {
+    let items = lua.create_table_with_capacity(found.items.len(), 0)?;
+    for item in &found.items {
+        let entry = lua.create_table_with_capacity(0, 1 + usize::from(highlights))?;
+        entry.set("path", item.path.as_str())?;
+        if highlights {
+            let ranges = lua.create_table_with_capacity(item.highlights.len(), 0)?;
+            for (from, to) in &item.highlights {
+                ranges.push(lua.create_sequence_from([*from, *to])?)?;
+            }
+            entry.set("highlights", ranges)?;
+        }
+        items.push(entry)?;
+    }
+    let tbl = lua.create_table_with_capacity(0, 5)?;
+    tbl.set("root", root)?;
+    tbl.set("complete", found.complete)?;
+    tbl.set("crashed", found.crashed)?;
+    tbl.set("truncated", found.truncated)?;
+    tbl.set("items", items)?;
+    Ok((Some(tbl), None))
+}
+
+async fn executor_fuzzy_files(
+    lua: &Lua,
+    plugin: &Arc<str>,
+    path: Option<String>,
+    query: String,
+    limit: usize,
+    highlights: bool,
+) -> LuaResult<Pair<Table>> {
+    let cancel = supersede(plugin);
+    let target = lua
+        .app_data_ref::<ExecutorRoute>()
+        .as_ref()
+        .and_then(|route| route.get());
+    let answer = async {
+        let Some((handle, workspace)) = target else {
+            return Err("executor resource route is not connected".to_owned());
+        };
+        let requested = match path {
+            Some(path) if Path::new(&path).is_absolute() => PathBuf::from(path),
+            Some(path) => workspace.join(path),
+            None => workspace.clone(),
+        };
+        let relative = requested
+            .strip_prefix(&workspace)
+            .map_err(|_| OUTSIDE_CWD_ERR.to_owned())?
+            .to_path_buf();
+        let prefix = relative.to_string_lossy().trim_end_matches('/').to_owned();
+        let listed = handle
+            .list_resources(maki_agent::mcp::EXECUTOR_SERVER_NAME)
+            .await
+            .map_err(|error| format!("executor resource list failed: {error}"))?;
+        let child_prefix = (!prefix.is_empty()).then(|| format!("{prefix}/"));
+        let token = Arc::clone(&cancel);
+        let items = spawn_blocking(move || {
+            let paths = listed
+                .iter()
+                .filter(|resource| resource.uri.starts_with("file:///"))
+                .filter_map(|resource| match &child_prefix {
+                    Some(prefix) => resource.name.strip_prefix(prefix),
+                    None => Some(resource.name.as_str()),
+                })
+                .filter(|path| !path.is_empty())
+                .collect::<Vec<_>>();
+            rank_paths(
+                paths,
+                &FileQuery {
+                    query: &query,
+                    limit,
+                    highlights,
+                },
+                &token,
+            )
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+        let root = requested.to_string_lossy().into_owned();
+        Ok((items, root))
+    }
+    .await;
+    retire(plugin, &cancel);
+    let (items, root) = try_pair!(answer);
+    let Some(items) = items.filter(|_| !cancel.load(Ordering::Relaxed)) else {
+        return Ok(err_pair(SUPERSEDED_ERR.to_owned()));
+    };
+    let found = Ranked {
+        items,
+        complete: true,
+        crashed: false,
+        truncated: false,
+    };
+    ranked_table(lua, &found, Some(root), highlights)
+}
+
 /// Rank the files and directories under {opts.path} against {opts.query} and
 /// return the best ones, best first, with the state of the walk behind them.
 ///
@@ -1525,6 +1627,9 @@ async fn fuzzy_files(
         .and_then(|o| o.opt_bool("highlights"))
         .unwrap_or(false);
     let path = opts.as_ref().and_then(|o| o.get::<String>("path").ok());
+    if crate::role::current(&lua) == crate::role::HostRole::Brain {
+        return executor_fuzzy_files(&lua, &plugin, path, query, limit, highlights).await;
+    }
 
     let cancel = supersede(&plugin);
     let token = Arc::clone(&cancel);
@@ -1568,31 +1673,7 @@ async fn fuzzy_files(
     let name = root.to_str().map(str::to_owned);
     remember_root(&plugin, root, reader);
 
-    let items = lua.create_table_with_capacity(found.items.len(), 0)?;
-    for item in &found.items {
-        let entry = lua.create_table_with_capacity(0, 1 + usize::from(highlights))?;
-        entry.set("path", item.path.as_str())?;
-        if highlights {
-            let ranges = lua.create_table_with_capacity(item.highlights.len(), 0)?;
-            for (from, to) in &item.highlights {
-                ranges.push(lua.create_sequence_from([*from, *to])?)?;
-            }
-            entry.set("highlights", ranges)?;
-        }
-        items.push(entry)?;
-    }
-    let tbl = lua.create_table_with_capacity(0, 5)?;
-    // The event that says a walk landed names the canonical root, and Lua has
-    // no way of its own to canonicalise, so without this a plugin that passed
-    // a symlinked or relative spelling cannot tell whether the event is about
-    // its own query. A root with no UTF-8 spelling is left out here as well,
-    // so the two are either the same string or no match at all.
-    tbl.set("root", name)?;
-    tbl.set("complete", found.complete)?;
-    tbl.set("crashed", found.crashed)?;
-    tbl.set("truncated", found.truncated)?;
-    tbl.set("items", items)?;
-    Ok((Some(tbl), None))
+    ranked_table(&lua, &found, name, highlights)
 }
 
 lua_table! {

@@ -182,7 +182,7 @@ With 0 you see only the header. The read, index and list tools default to 0, bec
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `allowed_private_hosts` | string[] | `[]` | Hosts allowed to resolve to a private or loopback address, as `host`, `host:port`, or a CIDR range. Plain `http://` is kept for them instead of being upgraded to `https://` |
+| `allowed_private_hosts` | string[] | `[]` | Hosts allowed to resolve to a private or loopback address, as `host`, `host:port`, or a CIDR range. Plain `http://` is kept for them instead of being upgraded to `https://`. An executor-side split host never refuses private addresses, so it needs no entries |
 
 `maki.net` refuses private, loopback and metadata addresses, because the model picks the URLs. List a host here to let it through:
 

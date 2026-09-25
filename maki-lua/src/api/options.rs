@@ -253,10 +253,11 @@ fn validate_user_opts(
 #[lua_fn]
 fn register_options(
     lua: &Lua,
-    #[ctx] plugin: Arc<str>,
+    #[ctx] owner: crate::api::Owner,
     #[ctx] opts: PluginOpts,
     spec: Table,
 ) -> LuaResult<Table> {
+    let plugin = owner.name;
     let mut entries: Vec<(String, Table)> = spec
         .pairs::<String, Table>()
         .collect::<LuaResult<_>>()

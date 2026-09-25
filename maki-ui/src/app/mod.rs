@@ -611,6 +611,7 @@ pub struct App {
     /// purpose: a kind the project adds mid-session is not something the user
     /// was shown, so `/trust` must not cover it and the next start asks.
     pub(crate) trust: TrustState,
+    pub(crate) split_mode: bool,
     pub(crate) usage_slot: Arc<ArcSwapOption<Vec<ProviderQuota>>>,
     /// The model picked for this tab while its provider is still building.
     /// Until it lands a run starts on the old one, so the status bar shows
@@ -756,6 +757,7 @@ impl App {
             tool_parts: HashMap::new(),
             storage,
             trust: TrustState::Inert,
+            split_mode: false,
             usage_slot: Arc::new(ArcSwapOption::empty()),
             picking: None,
             shared_history: None,

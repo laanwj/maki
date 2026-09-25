@@ -256,6 +256,31 @@ struct RequestParams {
     /// Carried rather than passed, so every hop is vetted against the same
     /// reach the first one was.
     egress: NetEgress,
+    /// Same carrying, same reason: every hop answers to the private-address
+    /// policy of the host that started the request.
+    policy: PrivatePolicy,
+}
+
+/// How this host treats private and loopback addresses. The brain and
+/// single-process maki sit on the user's own machine, so `maki.net` refuses
+/// them there. The executor process runs where the user placed it, next to
+/// `bash` and every other tool with raw egress, so there the host's own
+/// network policy is the only one that counts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PrivatePolicy {
+    /// Refuse private addresses unless `net.allowed_private_hosts` named them.
+    Guarded,
+    /// Never refuse on the address: the executor host's policy governs.
+    Executor,
+}
+
+impl PrivatePolicy {
+    pub(crate) fn of_role(role: crate::role::HostRole) -> Self {
+        match role {
+            crate::role::HostRole::Executor => Self::Executor,
+            _ => Self::Guarded,
+        }
+    }
 }
 
 /// Which rules a hop goes out under, settled by [`vet`] again for every hop.
@@ -398,7 +423,8 @@ async fn request(
     url: String,
     opts: Option<Table>,
 ) -> LuaResult<Pair<Table>> {
-    let params = try_pair!(extract_request_params(&url, egress, opts.as_ref()).await);
+    let policy = PrivatePolicy::of_role(crate::role::current(&lua));
+    let params = try_pair!(extract_request_params(&url, egress, opts.as_ref(), policy).await);
     let resp = try_pair!(do_request(params).await);
     Ok((Some(resp.into_table(&lua)?), None))
 }
@@ -408,7 +434,8 @@ async fn request(
 /// The plugin must list the host in `net_hosts`, best with its port
 /// (`"127.0.0.1:7777"`): unlike `request`, `net = true` alone reaches
 /// nothing. Private and loopback addresses are blocked like in `request`,
-/// unless `net.allowed_private_hosts` allows them.
+/// unless `net.allowed_private_hosts` allows them. On the executor side of a
+/// split they are the host's own policy, so they are not blocked there.
 ///
 /// `read` and `write` yield, so a connection that stays open belongs in a
 /// `maki.async.spawn` task. It closes on `conn:close()`, when the handle is
@@ -436,7 +463,7 @@ async fn request(
 /// end)
 #[lua_fn(guard = Net)]
 async fn connect(
-    _lua: Lua,
+    lua: Lua,
     #[ctx] egress: NetEgress,
     #[ctx] plugin: Arc<str>,
     host: String,
@@ -445,10 +472,11 @@ async fn connect(
 ) -> LuaResult<Pair<Conn>> {
     let secs = connect_timeout_secs(opts.as_ref())?;
     let allowed = ALLOWED_PRIVATE_HOSTS.load_full();
+    let policy = PrivatePolicy::of_role(crate::role::current(&lua));
     let stream = try_pair!(
         timeout(
             Duration::from_secs(secs),
-            open_stream(&host, port, &egress, &allowed)
+            open_stream(&host, port, &egress, &allowed, policy)
         )
         .await
         .unwrap_or_else(|_| Err(format!("connect to {host}:{port} timed out after {secs}s")))
@@ -470,6 +498,7 @@ async fn open_stream(
     port: u16,
     egress: &NetEgress,
     allowed: &HostAllowlist,
+    policy: PrivatePolicy,
 ) -> Result<TcpStream, String> {
     if egress.declared().is_none() {
         return Err(format!(
@@ -480,7 +509,7 @@ async fn open_stream(
     // No vetted addresses means a literal, which needs no real lookup, or an
     // allowlisted name, which the user trusts wherever it points.
     // Raw TCP is dialled directly, so no proxy can resolve the name for us.
-    let addrs = match guard(host, port, allowed, false).await? {
+    let addrs = match guard(host, port, allowed, false, policy).await? {
         Some(vetted) => vetted,
         None => lookup(host, port).await?,
     };
@@ -737,7 +766,10 @@ lua_table! {
     /// and metadata IP addresses are blocked to prevent SSRF, including
     /// after a redirect. Hosts listed in the `net.allowed_private_hosts` config
     /// option are exempt, and so is a provider plugin's own origin (see
-    /// `maki.net.request`). Failed requests (5xx) are retried automatically.
+    /// `maki.net.request`). On the executor side of a split no address is
+    /// refused: that process runs where the user placed it, next to every
+    /// other raw-egress tool, and plain HTTP is kept for private hosts.
+    /// Failed requests (5xx) are retried automatically.
     ///
     /// Requests reuse a pool of clients, so calls to the same host share one
     /// keep-alive connection rather than pay a fresh handshake each time.
@@ -787,11 +819,15 @@ async fn vet(
     url: &str,
     allowed: &HostAllowlist,
     egress: &NetEgress,
+    policy: PrivatePolicy,
 ) -> Result<(String, Route), String> {
     if let Ok(parsed) = Url::parse(url)
         && egress.vouches(&parsed)
     {
         return Ok((parsed.into(), Route::Provider));
+    }
+    if policy == PrivatePolicy::Executor {
+        return vet_executor(url, allowed, egress).await;
     }
     let url = validate_and_upgrade_url(url, allowed)?;
     let pin = check_ssrf(&url, allowed, proxy_env()).await?;
@@ -799,13 +835,62 @@ async fn vet(
     Ok((url, Route::Guarded(pin)))
 }
 
+/// The executor arm of [`vet`]. Which addresses are reachable is that
+/// host's own policy, so the guard resolves to classify and pin, never to
+/// refuse. Plain `http://` survives for private hosts, the local services
+/// that rarely carry a certificate; public names still upgrade to
+/// `https://`.
+async fn vet_executor(
+    url: &str,
+    allowed: &HostAllowlist,
+    egress: &NetEgress,
+) -> Result<(String, Route), String> {
+    let parsed = Url::parse(url).map_err(|e| format!("invalid URL {url}: {e}"))?;
+    let url = parsed.as_str();
+    if !url.starts_with(HTTP_SCHEME) && !url.starts_with(HTTPS_SCHEME) {
+        return Err(format!(
+            "URL must start with http:// or https://, got: {url}"
+        ));
+    }
+    let (host, port) = extract_host_port(url).ok_or("cannot extract host from URL")?;
+    // A literal classifies itself, and the guard answers `None` for it and
+    // for a name the user allowlisted, so only a resolved name reaches the
+    // classification below.
+    let literal_private = host.parse::<IpAddr>().is_ok_and(|ip| is_private_ip(&ip));
+    let addrs = guard(
+        host,
+        port,
+        allowed,
+        resolves_remotely(proxy_env(), url),
+        PrivatePolicy::Executor,
+    )
+    .await?;
+    let private = allowed.allows_host(host, port)
+        || literal_private
+        || addrs
+            .as_ref()
+            .is_some_and(|addrs| addrs.iter().any(|sa| is_private_ip(&sa.ip())));
+    let upgraded = match url.strip_prefix(HTTP_SCHEME) {
+        Some(rest) if !private => format!("{HTTPS_SCHEME}{rest}"),
+        _ => url.to_string(),
+    };
+    check_declared(host, port, egress)?;
+    let pin = addrs.map(|addrs| DnsPin {
+        host: host.to_string(),
+        port,
+        addr: addrs[0].ip(),
+    });
+    Ok((upgraded, Route::Guarded(pin)))
+}
+
 async fn extract_request_params(
     url: &str,
     egress: NetEgress,
     opts: Option<&Table>,
+    policy: PrivatePolicy,
 ) -> Result<RequestParams, String> {
     let allowed = ALLOWED_PRIVATE_HOSTS.load_full();
-    let (url, route) = vet(url, &allowed, &egress).await?;
+    let (url, route) = vet(url, &allowed, &egress, policy).await?;
 
     let method = opts
         .and_then(|o| o.get::<String>("method").ok())
@@ -861,6 +946,7 @@ async fn extract_request_params(
         line_match,
         route,
         egress,
+        policy,
     })
 }
 
@@ -1120,9 +1206,10 @@ pub(crate) async fn provider_get(
     url: &str,
     headers: Vec<(String, String)>,
     egress: NetEgress,
+    policy: PrivatePolicy,
 ) -> Result<ResponseData, NetError> {
     let allowed = ALLOWED_PRIVATE_HOSTS.load_full();
-    let (url, route) = vet(url, &allowed, &egress).await?;
+    let (url, route) = vet(url, &allowed, &egress, policy).await?;
     do_request(RequestParams {
         url,
         method: GET.to_owned(),
@@ -1134,6 +1221,7 @@ pub(crate) async fn provider_get(
         line_match: None,
         route,
         egress,
+        policy,
     })
     .await
 }
@@ -1233,7 +1321,7 @@ impl RequestParams {
         let target = base
             .join(location)
             .map_err(|e| format!("invalid redirect to {location}: {e}"))?;
-        let (target, route) = vet(target.as_str(), allowed, &self.egress).await?;
+        let (target, route) = vet(target.as_str(), allowed, &self.egress, self.policy).await?;
 
         let landed =
             Url::parse(&target).map_err(|e| format!("invalid redirect to {location}: {e}"))?;
@@ -1277,18 +1365,23 @@ async fn lookup(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
 /// those and not look the name up again. It answers `None` when DNS had no
 /// say: a literal address, an allowlisted name, or a name only the proxy can
 /// resolve.
+///
+/// Under [`PrivatePolicy::Guarded`] a private address is a refusal. Under
+/// [`PrivatePolicy::Executor`] nothing is refused on the address; the
+/// resolution still runs, so the caller can classify and pin.
 async fn guard(
     host: &str,
     port: u16,
     allowed: &HostAllowlist,
     via_proxy: bool,
+    policy: PrivatePolicy,
 ) -> Result<Option<Vec<SocketAddr>>, String> {
     if allowed.allows_host(host, port) {
         return Ok(None);
     }
 
     if let Ok(ip) = host.parse::<IpAddr>() {
-        if is_private_ip(&ip) {
+        if policy == PrivatePolicy::Guarded && is_private_ip(&ip) {
             return Err(format!(
                 "blocked: {ip} is a private/metadata address ({ALLOWLIST_HINT})"
             ));
@@ -1313,19 +1406,25 @@ async fn guard(
     } else {
         lookup(host, port).await?
     };
-    if let Some(sa) = addrs
-        .iter()
-        .find(|sa| is_private_ip(&sa.ip()) && !allowed.allows_ip(sa.ip(), port))
-    {
-        return Err(format!(
-            "blocked: {host} resolves to private address {} ({ALLOWLIST_HINT})",
-            sa.ip()
-        ));
-    }
-    if addrs.is_empty() {
-        return Err(format!(
-            "blocked: {host} resolves to no addresses ({ALLOWLIST_HINT})"
-        ));
+    if policy == PrivatePolicy::Guarded {
+        if let Some(sa) = addrs
+            .iter()
+            .find(|sa| is_private_ip(&sa.ip()) && !allowed.allows_ip(sa.ip(), port))
+        {
+            return Err(format!(
+                "blocked: {host} resolves to private address {} ({ALLOWLIST_HINT})",
+                sa.ip()
+            ));
+        }
+        if addrs.is_empty() {
+            return Err(format!(
+                "blocked: {host} resolves to no addresses ({ALLOWLIST_HINT})"
+            ));
+        }
+    } else if addrs.is_empty() {
+        // No verdict to enforce, so the client dials the name itself and
+        // reports whatever failure it meets.
+        return Ok(None);
     }
     Ok(Some(addrs))
 }
@@ -1341,13 +1440,15 @@ async fn check_ssrf(
     let via_proxy = resolves_remotely(proxy_env, url);
     // One pinned address, the first, which is the one the client would have
     // tried first anyway.
-    Ok(guard(host, port, allowed, via_proxy)
-        .await?
-        .map(|addrs| DnsPin {
-            host: host.to_string(),
-            port,
-            addr: addrs[0].ip(),
-        }))
+    Ok(
+        guard(host, port, allowed, via_proxy, PrivatePolicy::Guarded)
+            .await?
+            .map(|addrs| DnsPin {
+                host: host.to_string(),
+                port,
+                addr: addrs[0].ip(),
+            }),
+    )
 }
 
 fn is_private_ip(ip: &IpAddr) -> bool {
@@ -1518,7 +1619,7 @@ mod tests {
     }
 
     async fn request_params(url: &str, opts: Option<&Table>) -> Result<RequestParams, String> {
-        extract_request_params(url, NetEgress::default(), opts).await
+        extract_request_params(url, NetEgress::default(), opts, PrivatePolicy::Guarded).await
     }
 
     #[test_case(&[], "https://example.com/", "https://example.com/" ; "https_passthrough")]
@@ -1634,6 +1735,65 @@ mod tests {
         assert!(err.starts_with(BLOCKED_PREFIX), "{err}");
     }
 
+    #[test_case(LOOPBACK_PORT_URL, LOOPBACK_PORT_URL ; "private_literal_keeps_plain_http")]
+    #[test_case(LOCALHOST_URL, "http://localhost:8888/" ; "private_name_keeps_plain_http")]
+    #[test_case(METADATA_URL, METADATA_URL ; "metadata_address_is_not_refused")]
+    #[test_case(PUBLIC_HTTP_URL, "https://8.8.8.8/" ; "public_http_still_upgrades")]
+    #[tokio::test]
+    async fn executor_policy_vets_private_hosts_without_refusing(input: &str, vetted: &str) {
+        let params =
+            extract_request_params(input, NetEgress::default(), None, PrivatePolicy::Executor)
+                .await
+                .unwrap_or_else(|e| panic!("{input}: {e}"));
+        assert_eq!(params.url, vetted);
+    }
+
+    #[tokio::test]
+    async fn executor_policy_pins_the_resolved_private_address() {
+        let params = extract_request_params(
+            LOCALHOST_URL,
+            NetEgress::default(),
+            None,
+            PrivatePolicy::Executor,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(&params.route, Route::Guarded(Some(pin)) if pin.addr.is_loopback()),
+            "{:?}",
+            params.route
+        );
+    }
+
+    #[test_case(LOOPBACK_PORT_URL ; "literal")]
+    #[test_case(LOCALHOST_URL ; "name")]
+    #[tokio::test]
+    async fn guarded_policy_still_refuses_private_hosts(url: &str) {
+        let err = extract_request_params(url, NetEgress::default(), None, PrivatePolicy::Guarded)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{url} was not refused"));
+        assert!(err.starts_with(BLOCKED_PREFIX), "{err}");
+    }
+
+    #[test_case(LOOPBACK_PORT_URL, PrivatePolicy::Executor, true ; "executor_follows_to_loopback")]
+    #[test_case(LOOPBACK_PORT_URL, PrivatePolicy::Guarded, false ; "guarded_refuses_the_hop")]
+    #[tokio::test]
+    async fn redirect_hops_answer_the_request_policy(
+        location: &str,
+        policy: PrivatePolicy,
+        follows: bool,
+    ) {
+        let mut params = redirect_params(PUBLIC_URL);
+        params.policy = policy;
+        let result = redirect(&mut params, 302, location, &HostAllowlist::default()).await;
+        assert_eq!(
+            result.is_ok(),
+            follows,
+            "{location} under {policy:?}: {result:?}"
+        );
+    }
+
     #[test_case("HTTPS_PROXY", PROXY_URL, false, true ; "uppercase_https_proxy")]
     #[test_case("ALL_PROXY", PROXY_URL, true, true ; "all_proxy_covers_both")]
     #[test_case("http_proxy", PROXY_URL, true, false ; "http_proxy_leaves_https_direct")]
@@ -1664,6 +1824,7 @@ mod tests {
             line_match: None,
             route: Route::Guarded(None),
             egress: NetEgress::default(),
+            policy: PrivatePolicy::Guarded,
         }
     }
 
@@ -2151,7 +2312,8 @@ mod tests {
     #[test_case(Some(&[PUBLIC_HOST_ON_OTHER_PORT]), false ; "another_declared_port_is_denied")]
     #[tokio::test]
     async fn declared_net_hosts_gate_requests(hosts: Option<&[&str]>, allowed: bool) {
-        let result = extract_request_params(PUBLIC_URL, declared(hosts), None).await;
+        let result =
+            extract_request_params(PUBLIC_URL, declared(hosts), None, PrivatePolicy::Guarded).await;
         match result {
             Ok(_) => assert!(allowed, "{hosts:?} should be blocked"),
             Err(e) => assert!(
@@ -2172,9 +2334,10 @@ mod tests {
         allowed: bool,
     ) {
         const MOVED: u16 = 302;
-        let mut params = extract_request_params(PUBLIC_URL, declared(hosts), None)
-            .await
-            .unwrap();
+        let mut params =
+            extract_request_params(PUBLIC_URL, declared(hosts), None, PrivatePolicy::Guarded)
+                .await
+                .unwrap();
         let allowlist = ALLOWED_PRIVATE_HOSTS.load_full();
 
         let hop = params
@@ -2590,12 +2753,33 @@ mod tests {
         expected: Result<(), &str>,
     ) {
         let (_listener, port) = loopback_listener();
-        let result = open_stream(host, port, &declared(net_hosts), &allowlist(private)).await;
+        let result = open_stream(
+            host,
+            port,
+            &declared(net_hosts),
+            &allowlist(private),
+            PrivatePolicy::Guarded,
+        )
+        .await;
         match (result, expected) {
             (Ok(_), Ok(())) => {}
             (Err(err), Err(hint)) => assert!(err.contains(hint), "got: {err}"),
             (result, _) => panic!("expected {expected:?}, got {:?}", result.err()),
         }
+    }
+
+    #[tokio::test]
+    async fn executor_connect_reaches_loopback_without_the_allowlist() {
+        let (_listener, port) = loopback_listener();
+        open_stream(
+            LOOPBACK_HOST,
+            port,
+            &declared(Some(&[LOOPBACK_HOST])),
+            &HostAllowlist::default(),
+            PrivatePolicy::Executor,
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -2606,6 +2790,7 @@ mod tests {
             port,
             &declared(Some(&[LOOPBACK_HOST])),
             &allowlist(&[LOOPBACK_HOST]),
+            PrivatePolicy::Guarded,
         )
         .await
         .unwrap_err();

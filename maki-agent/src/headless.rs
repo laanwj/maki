@@ -28,7 +28,7 @@ use crate::prompt::ResolvedPrompts;
 use crate::session::{Resumed, SessionTrack};
 use crate::template;
 use crate::tools::{
-    BackgroundFor, FileAccess, LocalTools, RequestTools, ToolAudience, ToolRegistry,
+    BackgroundFor, FileAccess, LocalTools, RequestTools, ToolAudience, ToolFilter, ToolRegistry,
 };
 use crate::types::EventSender;
 use crate::{
@@ -407,10 +407,14 @@ impl ContextSpec {
 /// would put in the model's context from MCP (always-load definitions and
 /// `tool_search`). Probed as [`ToolDeferral::Client`] because the native
 /// array lists every deferred definition too.
-fn advertised_tool_names(tools: &Value, mcp: Option<&McpSession>) -> Vec<String> {
+fn advertised_tool_names(
+    tools: &Value,
+    mcp: Option<&McpSession>,
+    filter: &ToolFilter,
+) -> Vec<String> {
     let mut probe = tools.clone();
     if let Some(mcp) = mcp {
-        mcp.extend_tools(&mut probe, ToolDeferral::Client);
+        mcp.extend_tools_filtered(&mut probe, ToolDeferral::Client, ToolAudience::MAIN, filter);
     }
     extract_tool_names(&probe)
 }
@@ -424,6 +428,8 @@ pub struct InteractiveParams {
     pub excluded_tools: Vec<&'static str>,
     pub mcp_handle: Option<McpHandle>,
     pub initial_wd: PathBuf,
+    /// Canonical tool workspace when it differs from the brain process.
+    pub cwd_override: Option<String>,
     pub resumed: Resumed,
     /// The right to write [`Self::resumed`]'s session, taken before its
     /// transcript was read, in the dir it was read from.
@@ -499,7 +505,8 @@ impl InteractiveHandle {
 }
 
 pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle, SessionEvents) {
-    let vars = template::env_vars();
+    let cwd_override = params.cwd_override.clone();
+    let vars = template::env_vars(cwd_override.as_deref());
     let cwd = vars.apply("{cwd}").into_owned();
     let config = params.config.instructions.clone();
     let instructions = blocking(move || agent::load_instructions(&cwd, &config)).await;
@@ -522,7 +529,11 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
         .mcp_handle
         .clone()
         .map(|h| McpSession::new(h, &params.resumed.history));
-    let tool_names = advertised_tool_names(initial.tools.definitions(), mcp.as_ref());
+    let tool_names = advertised_tool_names(
+        initial.tools.definitions(),
+        mcp.as_ref(),
+        initial.tools.filter(),
+    );
 
     let (guard, events) = event_stream();
     let base_tx = guard.sender(0);
@@ -535,7 +546,9 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
     let session_ref = params.resumed.id.clone();
     let mailbox = open_mailbox(&params.resumed);
 
-    let working_dir = params.initial_wd.to_string_lossy().into_owned();
+    let working_dir = cwd_override
+        .clone()
+        .unwrap_or_else(|| params.initial_wd.to_string_lossy().into_owned());
     let mut permissions_config = params.permissions_config;
     permissions_config.yolo |= params.yolo;
     let permissions = Arc::new(PermissionManager::new(
@@ -569,6 +582,7 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
         let seed = publish_seed(&mailbox, &params.background, || {
             AgentSeed::new(
                 session_ref_clone.clone(),
+                cwd_override.clone(),
                 Arc::new(ArcSwap::from_pointee(ModelSlot {
                     model: model.clone(),
                     provider: Arc::clone(&provider),
@@ -682,6 +696,7 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
                             tool_output_lines: ToolOutputLines::default(),
                             permissions: Arc::clone(&task_permissions),
                             session_id: Some(session_ref_clone.clone()),
+                            cwd_override: cwd_override.clone(),
                             background_for: BackgroundFor::None,
                             task_id: None,
                             mailbox: Some(mailbox.clone()),
@@ -1167,6 +1182,7 @@ mod tests {
             excluded_tools: Vec::new(),
             mcp_handle: None,
             initial_wd: tmp.path().to_path_buf(),
+            cwd_override: None,
             resumed: Resumed::empty(SessionRef::from(id)),
             claim: SessionClaim::acquire(id, &dir).expect("nothing else holds it"),
             yolo: false,
@@ -1477,7 +1493,7 @@ mod tests {
         let base = serde_json::json!([{"name": "read"}]);
         let mcp =
             crate::mcp::test_support::stub_session(&[("srv.fetch_issue", "Fetch a GitHub issue")]);
-        let names = advertised_tool_names(&base, Some(&mcp));
+        let names = advertised_tool_names(&base, Some(&mcp), &ToolFilter::All);
         assert_eq!(
             names,
             vec!["read", crate::mcp::TOOL_SEARCH_TOOL_NAME],
@@ -1488,7 +1504,10 @@ mod tests {
             serde_json::json!([{"name": "read"}]),
             "probing must not bake MCP entries into the base tools"
         );
-        assert_eq!(advertised_tool_names(&base, None), vec!["read"]);
+        assert_eq!(
+            advertised_tool_names(&base, None, &ToolFilter::All),
+            vec!["read"]
+        );
     }
 
     /// The ordering the SDK and `-p` exits rest on: the stream ends and the

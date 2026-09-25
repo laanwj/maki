@@ -1286,10 +1286,13 @@ fn text_edit(edit: &Table) -> LuaResult<TextEdit> {
 /// end
 #[lua_fn]
 async fn open_editor(
-    _lua: Lua,
+    lua: Lua,
     #[ctx] tx: Option<UnboundedSender<UiAction>>,
     path: String,
 ) -> LuaResult<i32> {
+    if let Some(error) = crate::role::current(&lua).executor_gate("maki.ui.open_editor") {
+        return Err(error);
+    }
     let path = PathBuf::from(path);
     Ok(ui_roundtrip(tx.as_ref(), |reply_tx| UiAction::OpenEditor {
         path,
@@ -1366,6 +1369,9 @@ fn open_win(
     buf: mlua::AnyUserData,
     opts: Table,
 ) -> LuaResult<WinHandle> {
+    if let Some(error) = crate::role::current(lua).executor_gate("maki.ui.open_win") {
+        return Err(error);
+    }
     let buf_handle = buf.borrow::<buf::BufHandle>()?;
     let session = session_opt(OPEN_WIN, &opts)?.or_else(|| Lineage::current(lua).session);
     let title: String = opts.get("title").unwrap_or_default();

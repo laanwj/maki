@@ -76,6 +76,38 @@ Use `path` to connect to a server listening on a Unix socket. The server exchang
 path = "/run/user/1000/tools.sock"
 ```
 
+### Local brain/executor split
+
+On Unix, Maki can run workspace tools in a separate local process connected over a Unix socket. Start the executor before the client and give both the same socket:
+
+```bash
+maki serve --socket /tmp/maki-executor.sock --workspace ~/src/project
+maki --executor-socket /tmp/maki-executor.sock
+```
+
+`MAKI_EXECUTOR_SOCKET` sets the same client path. `--executor-socket` overrides the environment, which overrides this enabled reserved entry in `mcp.toml`:
+
+```toml
+[mcp.executor]
+path = "/tmp/maki-executor.sock"
+```
+
+An override replaces the configured transport and path for this run without editing the file. The reserved entry must use `path`. A disabled entry without an override leaves split mode off. Startup fails if the executor cannot answer, since continuing without its workspace tools would change the agent's authority.
+
+The executor reports its canonical workspace before Maki resolves or forks the session and before sessions reopen on `/reload`. Each reload reads the current socket configuration and repeats the probe. A changed workspace updates the open runtimes; a failed probe stops the reload. Session storage, the system prompt, the status display, and subagents use that path while the brain process keeps its own filesystem cwd. `/cd` and plan files remain local brain state.
+
+In split mode:
+
+- Stdio MCP servers are not supported. A stdio entry makes startup fail with an error naming the server. Use an HTTP server instead. Single-process Maki continues to support stdio.
+- HTTP and OAuth MCP servers stay with the brain. An HTTP failure does not stop unrelated non-split servers.
+- `webfetch` runs below the executor. Every `maki.net` call there answers to that host's own network policy, so no address is refused and plain `http://` is kept for local hosts. Single-process maki and the brain keep the guard, where `net.allowed_private_hosts` still governs. `websearch` stays with the brain.
+- Bundled brain plugins, providers, slash commands, keymaps, plans, and brain-side tool views load locally. Executor tools and resources load from role-selected builtins and `autoload/executor/*.lua` under the global config dir. Third-party package trees are not pushed. A package role mismatch fails its load. A non-builtin brain plugin cannot register an executor tool; use a brain-side view for presentation instead.
+- `autoload/brain/*.lua` supplies views and prompts. `maki.fn.has("brain")`, `"executor"`, and `"split"` let one source choose its path. Executor windows, commands, prompt replacement, keymaps, task/model/TUI calls, and permission-rule registration are refused. Text helpers, flash messages, and resource registration remain available where their role uses them.
+- The stored project trust verdict is passed through without another dialog. Executor permission denials still apply before the tool runs. `view_image` is published to vision-capable models and resolves paths against the executor workspace, the session's cwd.
+- The `@` popup ranks the executor's resources. Sending `@path` attaches its text, or its image bytes for PNG, JPEG, GIF, and WebP paths. Read errors and other binary formats reject the input. `--image` uses the same resource reads in print and SDK mode. Resource files are capped at the 64 MiB executor payload limit.
+
+Tool progress updates the registered brain view without changing model history or creating a second tool row. ACP does not support split mode. `maki acp --executor-socket ...`, its environment equivalent, and an enabled `[mcp.executor]` entry fail at startup with a direct error. Ordinary per-client ACP cwd and elicitation channels remain unchanged.
+
 ### All options
 
 | Field | Type | Default | Notes |

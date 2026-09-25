@@ -137,6 +137,7 @@ The rules:
 | [`maki.json.SchemaValidator`](#maki-json-SchemaValidator) | A compiled JSON Schema validator. |
 | [`maki.keymap`](#maki-keymap) | Key mappings, modeled after `vim.keymap`. |
 | [`maki.log`](#maki-log) | Structured logging for plugins. |
+| [`maki.mcp`](#maki-mcp) | MCP resource registration for executor-served state. |
 | [`maki.model`](#maki-model) | The model behind the focused session. |
 | [`maki.net`](#maki-net) | HTTP, plain TCP, and Unix sockets for plugins. |
 | [`maki.net.Conn`](#maki-net-Conn) | A TCP or Unix socket connection, from `maki.net.connect`, `maki.net.connect_unix` or `Listener:accept`. |
@@ -640,6 +641,43 @@ maki.api.register_command({
   handler = function()
     maki.ui.flash("Hello from my plugin!")
   end,
+})
+```
+
+---
+
+### `maki.api.register_tool_view()` {#maki-api-register_tool_view}
+
+```lua
+maki.api.register_tool_view({spec})
+```
+
+Register brain-side presentation for a routed tool. Start returns state
+passed to progress and done; its optional second result follows the header
+contract. One view per tool, with the last registration winning.
+
+Restore replays start then done with persisted raw input and output. The
+start callback's `ctx:live_buf` supplies the body and owns its click history.
+
+**Parameters:**
+
+- `{spec}` (`table`) View specification:
+  - `tool` (`string`) Required. Bare executor or qualified `server.tool` name.
+  - `start` (`function`) Optional. `function(input, ctx) -> state[, header]`.
+  - `progress` (`function`) Optional. `function(state, payload)`.
+  - `done` (`function`) Optional. `function(state, input, output, is_error)`.
+
+**Example:**
+
+```lua
+maki.api.register_tool_view({
+  tool = "python",
+  start = function(input, ctx)
+    local buf = maki.ui.buf()
+    ctx:live_buf(buf)
+    return { buf = buf }, "running python"
+  end,
+  done = function(state, input, output) state.buf:line(output) end,
 })
 ```
 
@@ -2954,6 +2992,23 @@ end
 
 ---
 
+### `maki.fn.has()` {#maki-fn-has}
+
+```lua
+maki.fn.has({what})
+```
+
+Report this plugin host's brain/executor placement. Single-process maki
+answers `brain = 1` and `split = 0`.
+
+**Parameters:**
+
+- `{what}` (`string`) `"executor"`, `"brain"`, or `"split"`.
+
+**Returns:** (`integer`) 1 for a match, 0 otherwise.
+
+---
+
 ### `maki.fn.winsaveview()` {#maki-fn-winsaveview}
 
 ```lua
@@ -4522,6 +4577,36 @@ maki.log.error("failed to connect to API")
 ```
 
 
+## maki.mcp {#maki-mcp}
+
+MCP resource registration for executor-served state.
+
+---
+
+### `maki.mcp.register_resource()` {#maki-mcp-register_resource}
+
+```lua
+maki.mcp.register_resource({spec})
+```
+
+Register {spec.uri}, served by {spec.read}. The callback receives the URI
+and returns `(text, err)`. One provider per URI; a later registration by
+the same host replaces the earlier one.
+
+**Parameters:**
+
+- `{spec}` (`table`) `{ uri = string, read = function }`
+
+**Example:**
+
+```lua
+maki.mcp.register_resource({
+  uri = "maki://example/current",
+  read = function(uri) return uri end,
+})
+```
+
+
 ## maki.model {#maki-model}
 
 The model behind the focused session. Good for a keybind that flips
@@ -4728,7 +4813,10 @@ HTTP, plain TCP, and Unix sockets for plugins.
 and metadata IP addresses are blocked to prevent SSRF, including
 after a redirect. Hosts listed in the `net.allowed_private_hosts` config
 option are exempt, and so is a provider plugin's own origin (see
-`maki.net.request`). Failed requests (5xx) are retried automatically.
+`maki.net.request`). On the executor side of a split no address is
+refused: that process runs where the user placed it, next to every
+other raw-egress tool, and plain HTTP is kept for private hosts.
+Failed requests (5xx) are retried automatically.
 
 Requests reuse a pool of clients, so calls to the same host share one
 keep-alive connection rather than pay a fresh handshake each time.
@@ -4823,7 +4911,8 @@ language server running on your machine. There is no TLS.
 The plugin must list the host in `net_hosts`, best with its port
 (`"127.0.0.1:7777"`): unlike `request`, `net = true` alone reaches
 nothing. Private and loopback addresses are blocked like in `request`,
-unless `net.allowed_private_hosts` allows them.
+unless `net.allowed_private_hosts` allows them. On the executor side of a
+split they are the host's own policy, so they are not blocked there.
 
 `read` and `write` yield, so a connection that stays open belongs in a
 `maki.async.spawn` task. It closes on `conn:close()`, when the handle is
@@ -9633,6 +9722,7 @@ return M
 -- shows a directory the same way. Listing also loads the directory's
 -- instruction files onto the call.
 function M.list(path, ctx)
+function M.opts(ctx)
 function M.view(text, ctx)
 ```
 
@@ -10056,6 +10146,10 @@ function ToolView.restore_lines(lines: { Line }, opts: Opts?): Buf
 -- Rebuild a collapsed view from a tool's saved llm_output, click-to-toggle
 -- wired. For `restore` hooks.
 function ToolView.restore(output: string, opts: Opts?): Buf
+
+-- Same render into an existing buf: a brain-side view's `done` gets no ctx to
+-- publish a buf with, so it fills the one its `start` published.
+function ToolView.populate(buf, text, opts)
 
 -- Same, for tools whose live output goes through markdown (`format =
 -- "markdown"`). {opts.width} is the wrap width and defaults to the body

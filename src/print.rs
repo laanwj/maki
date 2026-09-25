@@ -30,10 +30,12 @@ use maki_lua::{EventHandle, SessionEndReason};
 use maki_providers::TokenUsage;
 use maki_providers::model::Model;
 use maki_storage::id::SessionRef;
+use maki_storage::log::LogSink;
 use maki_storage::sessions::SessionClaim;
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::executor_log::ExecutorLogDrain;
 use crate::interrupt::Interrupt;
 use crate::sdk_mode::NOTICE_SUBTYPE;
 use crate::subagent_tasks::{SubagentTasks, TaskMessage};
@@ -251,6 +253,9 @@ pub struct PrintParams {
     pub plugin_rules: Arc<PluginRuleStore>,
     pub project_config: ProjectConfig,
     pub host_prompt: HostPrompt,
+    pub executor: Option<(PathBuf, maki_agent::mcp::push::ExecutorPush)>,
+    pub session_cwd: String,
+    pub log_sink: Option<LogSink>,
     /// Which session this run continues and writes under, and where. Resolved
     /// by the caller from the same flags every other entry point reads.
     pub resumed: Resumed,
@@ -280,6 +285,9 @@ pub async fn run(params: PrintParams) -> Result<Interrupt> {
         plugin_rules,
         project_config,
         host_prompt,
+        executor,
+        session_cwd,
+        log_sink,
         resumed,
         claim,
         background_wait,
@@ -294,7 +302,10 @@ pub async fn run(params: PrintParams) -> Result<Interrupt> {
         }
     };
 
-    let images = load_images(&image_paths)?;
+    let local_images = executor
+        .is_none()
+        .then(|| load_images(&image_paths))
+        .transpose()?;
     // After the prompt is read, so a signal still ends a stdin read at once.
     let interrupt = Interrupt::install();
 
@@ -303,12 +314,40 @@ pub async fn run(params: PrintParams) -> Result<Interrupt> {
         .await;
 
     let initial_wd = std::env::current_dir().unwrap_or_else(|_| ".".into());
-    let cwd = initial_wd.to_string_lossy().into_owned();
+    let cwd_override = executor.is_some().then_some(session_cwd.clone());
     let (mcp_handle, mcp_config_errors) =
-        maki_agent::mcp::start_connected(&initial_wd, project_config.clone()).await;
+        maki_agent::mcp::start_connected_split(&initial_wd, project_config.clone(), executor)
+            .await
+            .map_err(|error| eyre!("{error}"))?;
     if !mcp_config_errors.is_empty() {
         eprintln!("MCP config error: {mcp_config_errors}");
     }
+    let images = match local_images {
+        Some(images) => images,
+        None => {
+            let connection = mcp_handle
+                .as_ref()
+                .ok_or_else(|| eyre!("split mode has no executor resource connection"))?;
+            let session = maki_agent::McpSession::new(connection.clone(), &[]);
+            let mut images = Vec::with_capacity(image_paths.len());
+            for path in &image_paths {
+                let media_type = maki_ui::image::media_type_for(path)
+                    .ok_or_else(|| eyre!("unsupported image type: {}", path.display()))?;
+                images.push(
+                    maki_agent::mcp::resources::read_image(
+                        &session,
+                        std::path::Path::new(&session_cwd),
+                        path,
+                        media_type,
+                    )
+                    .await
+                    .map_err(|error| eyre!("{error}"))?,
+                );
+            }
+            images
+        }
+    };
+    let executor_logs = ExecutorLogDrain::start(mcp_handle.as_ref(), log_sink);
 
     let (handle, mut events) = headless::spawn_interactive(InteractiveParams {
         model: model.clone(),
@@ -319,6 +358,7 @@ pub async fn run(params: PrintParams) -> Result<Interrupt> {
         excluded_tools: vec![QUESTION_TOOL_NAME],
         mcp_handle,
         initial_wd,
+        cwd_override,
         resumed,
         claim,
         yolo: false,
@@ -367,7 +407,7 @@ pub async fn run(params: PrintParams) -> Result<Interrupt> {
         Some(out) => out.emit(&InitEvent {
             event_type: "system",
             subtype: "init",
-            cwd: &cwd,
+            cwd: &session_cwd,
             session_id: &session_id,
             tools: &tool_names,
             model: &model.id,
@@ -386,7 +426,7 @@ pub async fn run(params: PrintParams) -> Result<Interrupt> {
         &lua_handle,
         HeadlessMeta {
             id: session_id.to_string(),
-            cwd: cwd.clone(),
+            cwd: session_cwd,
             model: model.spec(),
         },
         // `maki -p` sends its one prompt in build mode and never switches.
@@ -419,6 +459,7 @@ pub async fn run(params: PrintParams) -> Result<Interrupt> {
             | AgentEvent::ToolPending { .. }
             | AgentEvent::ToolStart(_)
             | AgentEvent::ToolOutput { .. }
+            | AgentEvent::ToolProgress { .. }
             | AgentEvent::ToolDone(_)
             | AgentEvent::ToolMovable { .. }
             | AgentEvent::ToolParts { .. }
@@ -506,6 +547,9 @@ pub async fn run(params: PrintParams) -> Result<Interrupt> {
         }
     }
     let track = headless::await_shutdown(task).await;
+    if let Some(logs) = executor_logs {
+        logs.stop().await;
+    }
     lua_handle
         .end_sessions([session_id.id()], SessionEndReason::Completed)
         .await;

@@ -2,10 +2,11 @@
 //! lists that can drift. MCP tools are not in here, they live in [`crate::mcp`].
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll};
 
@@ -15,7 +16,7 @@ use maki_config::Permission;
 use serde_json::{Value, json};
 
 use crate::template::Vars;
-use crate::{BufferSnapshot, ToolDoneEvent, ToolOutput};
+use crate::{BufferSnapshot, SharedBuf, ToolDoneEvent, ToolOutput};
 
 use super::hook::ToolHook;
 use super::schema::sanitize_tool_input_schema;
@@ -238,6 +239,74 @@ impl PermissionScopes {
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+pub struct ViewStartOutcome {
+    pub header: HeaderResult,
+    pub body: Option<Arc<SharedBuf>>,
+}
+
+#[derive(Clone)]
+struct RegisteredView {
+    owner: Arc<str>,
+    registration: ViewRegistration,
+    hook: ViewHook,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ViewInstance(u64);
+
+impl ViewInstance {
+    pub fn new() -> Self {
+        static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+impl Default for ViewInstance {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ViewRegistration(u64);
+
+impl ViewRegistration {
+    pub fn new() -> Self {
+        static NEXT_REGISTRATION: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT_REGISTRATION.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+impl Default for ViewRegistration {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Clone)]
+pub struct ViewHook {
+    pub start: Arc<dyn Fn(ViewStart) -> BoxFuture<'static, Option<ViewStartOutcome>> + Send + Sync>,
+    pub progress:
+        Arc<dyn Fn(ViewInstance, Arc<str>, Value) -> BoxFuture<'static, ()> + Send + Sync>,
+    pub done: Arc<dyn Fn(ViewDone) -> BoxFuture<'static, ()> + Send + Sync>,
+}
+
+pub struct ViewStart {
+    pub instance: ViewInstance,
+    pub call_id: Arc<str>,
+    pub tool: Arc<str>,
+    pub input: Value,
+    pub ctx: ToolContext,
+}
+
+pub struct ViewDone {
+    pub instance: ViewInstance,
+    pub call_id: Arc<str>,
+    pub input: Value,
+    pub output: String,
+    pub is_error: bool,
+}
+
 /// Holds the parsed input so start-event and `execute` share one parse pass.
 /// `permission_scopes` and `mutable_path` belong here because only the parsed
 /// call knows which file it will touch.
@@ -295,6 +364,10 @@ pub trait Tool: Send + Sync + 'static {
     fn reach(&self) -> Option<ToolReach> {
         None
     }
+    /// Native preview machinery wins over a registered routed-tool view.
+    fn has_own_display(&self) -> bool {
+        false
+    }
     fn parse(&self, input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError>;
 }
 
@@ -325,6 +398,7 @@ pub struct ToolRegistry {
     /// The agent loop's own slots. They live here because the registry is the
     /// one handle every run already carries.
     agent_hook: ArcSwapOption<Box<dyn AgentHook>>,
+    views: ArcSwap<HashMap<Arc<str>, RegisteredView>>,
 }
 
 /// `ArcSwapOption` needs a sized payload, hence the `Box`. Auto-deref hides
@@ -350,7 +424,33 @@ impl ToolRegistry {
             tools: ArcSwap::from_pointee(Vec::new()),
             hook: ArcSwapOption::empty(),
             agent_hook: ArcSwapOption::empty(),
+            views: ArcSwap::from_pointee(HashMap::new()),
         }
+    }
+
+    pub fn set_view(
+        &self,
+        tool: &str,
+        owner: Arc<str>,
+        registration: ViewRegistration,
+        view: ViewHook,
+    ) {
+        self.views.rcu(|current| {
+            let mut next = current.as_ref().clone();
+            next.insert(
+                Arc::from(tool),
+                RegisteredView {
+                    owner: Arc::clone(&owner),
+                    registration,
+                    hook: view.clone(),
+                },
+            );
+            next
+        });
+    }
+
+    pub fn tool_view(&self, tool: &str) -> Option<ViewHook> {
+        self.views.load().get(tool).map(|view| view.hook.clone())
     }
 
     /// Installed by the plugin host once its Lua thread is up. Last writer
@@ -455,9 +555,34 @@ impl ToolRegistry {
 
     pub fn clear_lua(&self) {
         self.tools.store(Arc::default());
+        self.views.store(Arc::default());
+    }
+
+    pub fn clear_plugin_views(&self, plugin: &str) {
+        self.views.rcu(|current| {
+            current
+                .iter()
+                .filter(|(_, view)| view.owner.as_ref() != plugin)
+                .map(|(tool, view)| (Arc::clone(tool), view.clone()))
+                .collect::<HashMap<_, _>>()
+        });
+    }
+
+    pub fn remove_view(&self, tool: &str, registration: ViewRegistration) {
+        self.views.rcu(|current| {
+            let mut next = current.as_ref().clone();
+            if next
+                .get(tool)
+                .is_some_and(|view| view.registration == registration)
+            {
+                next.remove(tool);
+            }
+            next
+        });
     }
 
     pub fn clear_plugin(&self, plugin: &str) {
+        self.clear_plugin_views(plugin);
         self.tools.rcu(|current| {
             current
                 .iter()
@@ -789,6 +914,47 @@ mod tests {
     /// `/reload` re-registers the same lua tool names, so anything
     /// `clear_lua` leaves behind becomes a `NameConflict` that breaks every
     /// later reload.
+    #[test]
+    fn views_are_last_registration_wins_and_clear_with_lua() {
+        let registry = ToolRegistry::new();
+        let view = || ViewHook {
+            start: Arc::new(|_| Box::pin(async { None })),
+            progress: Arc::new(|_, _, _| Box::pin(async {})),
+            done: Arc::new(|_| Box::pin(async {})),
+        };
+        assert!(registry.tool_view("python").is_none());
+        registry.set_view(
+            "python",
+            Arc::from("view_test"),
+            ViewRegistration::new(),
+            view(),
+        );
+        let first = registry.tool_view("python").unwrap();
+        registry.set_view(
+            "python",
+            Arc::from("view_test"),
+            ViewRegistration::new(),
+            view(),
+        );
+        let second = registry.tool_view("python").unwrap();
+        assert!(!Arc::ptr_eq(&first.start, &second.start));
+        assert!(registry.tool_view("child.search").is_none());
+        registry.clear_plugin("view_test");
+        assert!(registry.tool_view("python").is_none());
+        registry.set_view(
+            "python",
+            Arc::from("other"),
+            ViewRegistration::new(),
+            view(),
+        );
+        registry.clear_plugin("view_test");
+        assert!(registry.tool_view("python").is_some());
+
+        registry.clear_lua();
+
+        assert!(registry.tool_view("python").is_none());
+    }
+
     #[test]
     fn clear_lua_removes_lua_and_allows_reregistration() {
         let reg = ToolRegistry::new();

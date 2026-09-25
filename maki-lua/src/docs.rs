@@ -80,6 +80,7 @@ pub fn api_docs() -> Vec<&'static ModuleDoc> {
         &api::json::VALIDATOR_DOCS,
         &api::keymap::DOCS,
         &api::log::DOCS,
+        &api::mcp::DOCS,
         &api::model::DOCS,
         &api::net::DOCS,
         &api::net::CONN_DOCS,
@@ -154,8 +155,7 @@ mod tests {
         let (ui_tx, _ui_rx) = unbounded_channel();
         create_maki_global(
             lua,
-            Arc::default(),
-            Arc::default(),
+            Default::default(),
             Owner {
                 name: Arc::from("docs-test"),
                 authority: DeclAuthority::ThirdParty,

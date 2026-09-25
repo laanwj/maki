@@ -111,7 +111,9 @@ fn send_live_buf(lua: &mlua::Lua, buf: &mlua::AnyUserData) -> mlua::Result<()> {
         cell.root_buf = Some(Arc::clone(&shared));
         (cell.live.clone(), cell.live_sink.clone())
     };
-    if let Some(live) = live {
+    if !crate::role::current(lua).is_executor()
+        && let Some(live) = live
+    {
         let _ = live.event_tx.send(maki_agent::AgentEvent::LiveToolBuf {
             id: live.tool_use_id.clone(),
             body: Arc::clone(&shared),
@@ -193,6 +195,7 @@ enum Caps {
     Restore {
         state: Option<serde_json::Value>,
         reason: RestoreReason,
+        allow_live_buf: bool,
     },
 }
 
@@ -245,6 +248,7 @@ impl LuaCtx {
             caps: Caps::Restore {
                 state: ctx.state,
                 reason: ctx.reason,
+                allow_live_buf: false,
             },
             cancel: CancelToken::none(),
             tool_output_lines: ctx.tool_output_lines,
@@ -264,6 +268,14 @@ impl LuaCtx {
             Caps::Handler { agent } => Some(agent),
             _ => None,
         }
+    }
+
+    pub(crate) fn restore_view(ctx: RestoreCtx) -> Self {
+        let mut this = Self::restore(ctx);
+        if let Caps::Restore { allow_live_buf, .. } = &mut this.caps {
+            *allow_live_buf = true;
+        }
+        this
     }
 
     fn config(&self) -> Option<&AgentConfig> {
@@ -337,6 +349,21 @@ impl UserData for LuaCtx {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_method("cancelled", |_, this, ()| Ok(this.cancel.is_cancelled()));
 
+        methods.add_method("progress", |lua, this, payload: LuaValue| {
+            let Some(agent) = this.agent() else {
+                return Ok(this.cap_err_pair("progress"));
+            };
+            let Some(id) = agent.tool_use_id.clone() else {
+                return Ok((None, Some("progress needs a current tool call".into())));
+            };
+            let payload: serde_json::Value = lua.from_value(payload)?;
+            agent
+                .event_tx
+                .send(AgentEvent::ToolProgress { id, payload })
+                .map_err(|error| mlua::Error::runtime(error.to_string()))?;
+            Ok((Some(true), None))
+        });
+
         methods.add_method("output_mode", |_, this, ()| Ok(this.output_mode().as_str()));
 
         methods.add_method("workflow", |_, this, ()| {
@@ -389,7 +416,13 @@ impl UserData for LuaCtx {
         });
 
         methods.add_method("live_buf", |lua, this, buf: mlua::AnyUserData| {
-            if matches!(this.caps, Caps::Restore { .. }) {
+            if matches!(
+                this.caps,
+                Caps::Restore {
+                    allow_live_buf: false,
+                    ..
+                }
+            ) {
                 return Ok(this.cap_err_pair("live_buf"));
             }
             send_live_buf(lua, &buf)?;
@@ -685,7 +718,7 @@ mod tests {
 
     use maki_agent::tools::test_support::stub_ctx_with;
     use maki_agent::tools::{LocalTool, ToolAudience};
-    use maki_agent::{AgentMode, InstructionBlock};
+    use maki_agent::{AgentEvent, AgentMode, EventSender, InstructionBlock};
     use mlua::Lua;
     use test_case::test_case;
 
@@ -872,6 +905,33 @@ mod tests {
         assert_eq!(LuaCtx::handler(&ctx).task_id(), expected);
         assert_eq!(LuaCtx::start(&ctx).task_id(), expected);
         assert_eq!(LuaCtx::restore(restore_ctx(&ctx)).task_id(), expected);
+    }
+
+    #[test]
+    fn progress_emits_its_tool_id_and_arbitrary_payload() {
+        let lua = Lua::new();
+        let mut ctx = populated_ctx();
+        let (events, mut receiver) = unbounded_channel();
+        ctx.event_tx = EventSender::new(events, 0);
+        let handler = lua.create_userdata(LuaCtx::handler(&ctx)).unwrap();
+        let (ok, err): (bool, Option<String>) = lua
+            .load("local ctx = ...; return ctx:progress({ line = { 'alpha', false } })")
+            .call(handler)
+            .unwrap();
+        assert!(ok, "{err:?}");
+        let event = receiver.try_recv().unwrap().event;
+        let AgentEvent::ToolProgress { id, payload } = event else {
+            panic!("expected tool progress, got {event:?}");
+        };
+        assert_eq!(id, TOOL_USE_ID);
+        assert_eq!(payload, serde_json::json!({"line": ["alpha", false]}));
+
+        let start = lua.create_userdata(LuaCtx::start(&ctx)).unwrap();
+        let (_, err): (Option<bool>, Option<String>) = lua
+            .load("local ctx = ...; return ctx:progress('not allowed here')")
+            .call(start)
+            .unwrap();
+        assert!(err.unwrap().contains("start ctx"));
     }
 
     #[test]

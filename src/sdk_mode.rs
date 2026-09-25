@@ -30,6 +30,7 @@ use maki_lua::session_snapshot::{HeadlessMeta, HeadlessSnapshot, MODE_BUILD, MOD
 use maki_providers::model::Model;
 use maki_providers::{ImageSource, StopReason, Timeouts, TokenUsage};
 use maki_storage::id::SessionRef;
+use maki_storage::log::LogSink;
 use maki_storage::sessions::SessionClaim;
 use maki_storage::stdin;
 use serde::Serialize;
@@ -40,6 +41,7 @@ use tokio::task::JoinHandle;
 use tracing::warn;
 
 use crate::cli::Cli;
+use crate::executor_log::ExecutorLogDrain;
 use crate::interrupt::Interrupt;
 use crate::subagent_tasks::{SubagentTasks, TaskMessage};
 
@@ -479,6 +481,9 @@ impl SdkWriter {
 
 pub struct SdkParams {
     pub cli: Cli,
+    pub executor: Option<(std::path::PathBuf, mcp::push::ExecutorPush)>,
+    pub session_cwd: String,
+    pub log_sink: Option<LogSink>,
     /// Which session this run continues and writes under, and where. Resolved
     /// by the caller from the same flags every other entry point reads.
     pub resumed: Resumed,
@@ -580,6 +585,9 @@ struct Shared {
 pub async fn run(params: SdkParams) -> Result<Interrupt> {
     let SdkParams {
         cli,
+        executor,
+        session_cwd,
+        log_sink,
         resumed,
         claim,
         model,
@@ -599,12 +607,16 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
     let stop = interrupt.stop();
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
-    let working_dir = cwd.to_string_lossy().into_owned();
+    let cwd_override = executor.is_some().then_some(session_cwd.clone());
 
-    let (mcp_handle, mcp_config_errors) = mcp::start_connected(&cwd, project_config.clone()).await;
+    let (mcp_handle, mcp_config_errors) =
+        mcp::start_connected_split(&cwd, project_config.clone(), executor)
+            .await
+            .map_err(|error| eyre!("{error}"))?;
     if !mcp_config_errors.is_empty() {
         eprintln!("MCP config error: {mcp_config_errors}");
     }
+    let executor_logs = ExecutorLogDrain::start(mcp_handle.as_ref(), log_sink);
 
     let startup_model = model.clone();
     let (handle, events) = headless::spawn_interactive(InteractiveParams {
@@ -616,6 +628,7 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
         excluded_tools: vec![QUESTION_TOOL_NAME],
         mcp_handle,
         initial_wd: cwd.clone(),
+        cwd_override,
         resumed,
         claim,
         yolo: permission_mode == PermissionMode::BypassPermissions,
@@ -647,7 +660,7 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
         out_tx,
     };
     writer.emit(WireInner::System(init_payload(
-        &working_dir,
+        &session_cwd,
         &handle.tool_names,
         &startup_model.id,
         permission_mode,
@@ -666,7 +679,7 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
         &lua_handle,
         HeadlessMeta {
             id: handle.session_id.to_string(),
-            cwd: working_dir.clone(),
+            cwd: session_cwd,
             model: startup_model.spec(),
         },
         // `set_permission_mode` can flip this mid-run, so read it per call.
@@ -797,6 +810,9 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
     // emits once it has answered every prompt stdin queued.
     let reported = pump.await.context("event pump")?;
     let track = headless::await_shutdown(task).await;
+    if let Some(logs) = executor_logs {
+        logs.stop().await;
+    }
     // Reaps session-owned plugin jobs before the writer task ends: an
     // orphan inheriting stdout would keep an orchestrator's read blocked
     // after maki exits.
@@ -1131,6 +1147,7 @@ impl EventPump {
             }
             AgentEvent::ToolPending { .. }
             | AgentEvent::ToolOutput { .. }
+            | AgentEvent::ToolProgress { .. }
             | AgentEvent::ToolDone(_)
             | AgentEvent::ToolMovable { .. }
             | AgentEvent::ToolParts { .. }

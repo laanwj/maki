@@ -33,6 +33,7 @@ If you pass a prompt (or pipe stdin) without `--print`, the TUI still opens and 
 | `--session-id`, `--fork-session` | yes | yes | yes |
 | `--max-turns`, `--max-budget-usd` | error | yes | yes |
 | `--permission-mode` | error | error | yes |
+| `--executor-socket` | yes | yes | yes |
 | `--include-partial-messages` | no | no | yes |
 
 `no` means the flag is ignored. `error` means Maki exits before the run starts. Subcommands reject `--image`, `--max-turns`, `--max-budget-usd`, `--permission-mode` and the system prompt flags, except that [`maki acp`](#maki-acp) and [`maki prompt`](#maki-prompt) take the system prompt flags.
@@ -65,6 +66,7 @@ If you pass a prompt (or pipe stdin) without `--print`, the TUI still opens and 
 | `--system-prompt <TEXT>` | Replace the main agent's whole system prompt, so project instructions are dropped too. Subagents keep their own |
 | `--append-system-prompt <TEXT>` | Add text to the end of the main agent's system prompt. Subagents do not get it, so put text they need in `AGENTS.local.md` |
 | `--permission-mode <MODE>` | SDK: `default`, `acceptEdits`, `plan`, or `bypassPermissions` |
+| `--executor-socket <PATH>` | Connect local workspace tools to the Unix executor at `PATH`. Overrides `MAKI_EXECUTOR_SOCKET` and `[mcp.executor]`. See [MCP split mode](/docs/mcp/#local-brainexecutor-split) |
 | `--include-partial-messages` | Stream partial deltas in SDK mode |
 
 Pass the system prompt flags again when you resume a session. Other text, or none, rebuilds the prompt and [starts the cache over](/docs/context/#one-prompt-per-session).
@@ -199,6 +201,14 @@ Packagers can turn both commands off, along with the startup check for a new ver
 ```bash
 MAKI_DISABLE_UPDATE=1 cargo build --release
 ```
+
+### `maki serve`
+
+```bash
+maki serve --socket /tmp/maki-executor.sock --workspace ~/src/project
+```
+
+Runs the local executor for [split mode](/docs/mcp/#local-brainexecutor-split). `--socket` is required. `--workspace` selects the exposed directory, creating it if needed, and defaults to the current directory. Other clients that know the socket can initialize it with their selected tool config. This is a Unix-only subcommand.
 
 ### `maki acp`
 

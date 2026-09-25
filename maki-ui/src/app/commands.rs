@@ -233,6 +233,11 @@ impl App {
     }
 
     fn cmd_cd(&mut self, args: &str) -> Vec<Action> {
+        const SPLIT_CD_ERR: &str = "/cd cannot change the fixed executor workspace in split mode";
+        if self.split_mode {
+            self.flash(SPLIT_CD_ERR.into());
+            return vec![];
+        }
         let path = if args.is_empty() {
             paths::home().unwrap_or_default()
         } else {

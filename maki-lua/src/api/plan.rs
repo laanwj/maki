@@ -396,6 +396,9 @@ async fn read(
     #[ctx] tx: Option<UnboundedSender<UiAction>>,
     opts: Option<Table>,
 ) -> LuaResult<Pair<Value>> {
+    if let Some(error) = crate::role::current(&lua).executor_gate("maki.plan.read") {
+        return Err(error);
+    }
     let session = match opts {
         Some(opts) => opts.opt("session")?,
         None => None,

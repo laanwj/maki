@@ -15,7 +15,8 @@ use maki_agent::tools::schema::{ParamSchema, to_json_schema, try_from_json, vali
 use maki_agent::tools::{
     BoxFuture, DescriptionContext, ExecFuture, HeaderFuture, HeaderResult, MovedCall, ParseError,
     PermissionScopes, ToolAudience, ToolContext, ToolExecResult, ToolFilter, ToolInvocation,
-    ToolReach, is_tool_enabled, timeout_annotation,
+    ToolReach, ViewDone, ViewHook, ViewInstance, ViewRegistration, ViewStart, ViewStartOutcome,
+    is_tool_enabled, timeout_annotation,
 };
 use maki_agent::{
     AgentEvent, BufferSnapshot, CallScope, ImageMediaType, ImageSource, SharedBuf, TextOutput,
@@ -23,6 +24,7 @@ use maki_agent::{
 };
 use maki_config::{Effect, PermissionRule, ToolKey, ToolOutputLines};
 use maki_lua_macro::{lua_fn, lua_table};
+use maki_providers::plugin::DeclAuthority;
 use mlua::{
     Function, Lua, LuaSerdeExt, LuaString, MultiValue, RegistryKey, Result as LuaResult, Table,
     Value as LuaValue,
@@ -47,14 +49,16 @@ use crate::plugin_permissions::{
     MANIFEST_FILE, Permission, PluginPermissions, PluginReach, require,
 };
 use crate::runtime::{
-    HintContent, Lineage, LiveCtx, PromptHintCallbacks, PromptHintRegistration, PromptTarget,
-    Request,
+    HintContent, Lineage, LiveCtx, PendingView, PendingViews, PromptHintCallbacks,
+    PromptHintRegistration, PromptTarget, Request, ViewFns,
 };
 
 const TOOL_NAME_MAX: usize = 64;
 const TOOL_HANDLER_RETURN_ERR: &str =
     "tool handler must return string or {output=string, is_error?=bool}";
 const TIMEOUT_PARSE_ERR: &str = "register_tool: 'timeout' must be a positive number, 0, or false";
+pub(crate) const BRAIN_REGISTER_TOOL_ERR: &str =
+    "register_tool: tools must live in executor-role plugins in split mode";
 const NARGS_ERR: &str = r#"register_command: 'nargs' must be 0, 1, "?", "*", or "+""#;
 const PERMISSION_RULE_KEYS: &[&str] = &["tool", "scope", "effect"];
 const MAX_HINT_CONTENT_SIZE: usize = 1024 * 1024;
@@ -274,6 +278,13 @@ pub(crate) struct PendingRule {
 
 pub(crate) type PendingRules = Arc<Mutex<Vec<PendingRule>>>;
 
+#[derive(Clone, Default)]
+pub(crate) struct PendingRegistrations {
+    pub(crate) tools: PendingTools,
+    pub(crate) rules: PendingRules,
+    pub(crate) views: PendingViews,
+}
+
 pub(crate) struct LuaTool {
     pub(crate) meta: ToolMeta,
     pub(crate) tx: UnboundedSender<Request>,
@@ -368,6 +379,10 @@ impl Tool for LuaTool {
                 prompted: p.scopes.is_some(),
             },
         })
+    }
+
+    fn has_own_display(&self) -> bool {
+        self.has_header_fn || self.has_start_fn
     }
 
     fn parse(&self, input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
@@ -854,11 +869,155 @@ fn register_prompt(
 #[lua_fn]
 fn register_tool(
     lua: &Lua,
-    #[ctx] pending: PendingTools,
+    #[ctx] pending: PendingRegistrations,
     #[ctx] reach: PluginReach,
+    #[ctx] owner: crate::api::Owner,
     spec: Table,
 ) -> LuaResult<()> {
-    register_tool_from_lua(lua, &spec, pending, reach.permissions())
+    if crate::role::current(lua) == crate::role::HostRole::Brain
+        && owner.authority != DeclAuthority::Bundled
+    {
+        return Err(mlua::Error::runtime(BRAIN_REGISTER_TOOL_ERR));
+    }
+    register_tool_from_lua(lua, &spec, pending.tools, reach.permissions())
+}
+
+/// Register brain-side presentation for a routed tool. Start returns state
+/// passed to progress and done; its optional second result follows the header
+/// contract. One view per tool, with the last registration winning.
+///
+/// Restore replays start then done with persisted raw input and output. The
+/// start callback's `ctx:live_buf` supplies the body and owns its click history.
+///
+/// @param spec table View specification:
+///   tool     (string)   Required. Bare executor or qualified `server.tool` name.
+///   start    (function) Optional. `function(input, ctx) -> state[, header]`.
+///   progress (function) Optional. `function(state, payload)`.
+///   done     (function) Optional. `function(state, input, output, is_error)`.
+/// @return
+/// @example
+/// maki.api.register_tool_view({
+///   tool = "python",
+///   start = function(input, ctx)
+///     local buf = maki.ui.buf()
+///     ctx:live_buf(buf)
+///     return { buf = buf }, "running python"
+///   end,
+///   done = function(state, input, output) state.buf:line(output) end,
+/// })
+#[lua_fn]
+fn register_tool_view(
+    lua: &Lua,
+    #[ctx] pending: PendingRegistrations,
+    #[ctx] owner: crate::api::Owner,
+    spec: Table,
+) -> LuaResult<()> {
+    if let Some(error) = crate::role::current(lua).executor_gate("register_tool_view") {
+        return Err(error);
+    }
+    let tool: String = spec.get("tool")?;
+    let start = spec.opt::<Function>("start")?;
+    let progress = spec.opt::<Function>("progress")?;
+    let done = spec.opt::<Function>("done")?;
+    if start.is_none() && progress.is_none() && done.is_none() {
+        return Err(mlua::Error::runtime(
+            "register_tool_view: at least one of start, progress, done is required",
+        ));
+    }
+    let mut fns = ViewFns {
+        plugin: owner.name,
+        registration: ViewRegistration::new(),
+        start: None,
+        progress: None,
+        done: None,
+    };
+    if let Some(function) = start {
+        fns.start = Some(lua.create_registry_value(function)?);
+    }
+    if let Some(function) = progress {
+        fns.progress = Some(lua.create_registry_value(function)?);
+    }
+    if let Some(function) = done {
+        fns.done = Some(lua.create_registry_value(function)?);
+    }
+    pending
+        .views
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(PendingView {
+            tool: Arc::from(tool.as_str()),
+            fns,
+        });
+    Ok(())
+}
+
+pub(crate) fn view_hook(
+    tool: Arc<str>,
+    registration: ViewRegistration,
+    tx: UnboundedSender<Request>,
+) -> ViewHook {
+    let tool_name = tool;
+    let start_tx = tx.clone();
+    let start_tool = Arc::clone(&tool_name);
+    let start_hook = Arc::new(move |start: ViewStart| {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let sent = start_tx.send(Request::ViewStart {
+            tool: Arc::clone(&start_tool),
+            registration,
+            instance: start.instance,
+            call_id: start.call_id,
+            input: start.input,
+            ctx: Box::new(LuaCtx::start(&start.ctx)),
+            reply: reply_tx,
+        });
+        let fallback_tool = Arc::clone(&start_tool);
+        Box::pin(async move {
+            if sent.is_err() {
+                return None;
+            }
+            reply_rx.await.ok().flatten().map(|reply| ViewStartOutcome {
+                header: reply
+                    .header
+                    .unwrap_or_else(|| HeaderResult::plain(fallback_tool.to_string())),
+                body: reply.body,
+            })
+        }) as BoxFuture<'static, Option<ViewStartOutcome>>
+    });
+
+    let progress_tx = tx.clone();
+    let progress_hook = Arc::new(
+        move |instance: ViewInstance, _call_id: Arc<str>, payload: Value| {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            let _ = progress_tx.send(Request::ViewProgress {
+                instance,
+                payload,
+                reply: reply_tx,
+            });
+            Box::pin(async move {
+                let _ = reply_rx.await;
+            }) as BoxFuture<'static, ()>
+        },
+    );
+
+    let done_hook = Arc::new(move |done: ViewDone| {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let _ = tx.send(Request::ViewDone {
+            instance: done.instance,
+            call_id: done.call_id,
+            input: done.input,
+            output: done.output,
+            is_error: done.is_error,
+            reply: reply_tx,
+        });
+        Box::pin(async move {
+            let _ = reply_rx.await;
+        }) as BoxFuture<'static, ()>
+    });
+    ViewHook {
+        start: start_hook,
+        progress: progress_hook,
+        done: done_hook,
+    }
 }
 
 /// Declare an agent permission rule for a native tool. Use it to pre-allow
@@ -899,10 +1058,13 @@ fn register_tool(
 #[lua_fn]
 fn register_permission_rule(
     lua: &Lua,
-    #[ctx] pending_rules: PendingRules,
+    #[ctx] pending: PendingRegistrations,
     #[ctx] reach: PluginReach,
     spec: Table,
 ) -> LuaResult<()> {
+    if let Some(error) = crate::role::current(lua).executor_gate("register_permission_rule") {
+        return Err(error);
+    }
     for entry in spec.pairs::<String, LuaValue>() {
         let (key, _) = entry.map_err(|_| {
             mlua::Error::runtime("register_permission_rule: spec keys must be strings")
@@ -959,7 +1121,8 @@ fn register_permission_rule(
         )));
     }
 
-    pending_rules
+    pending
+        .rules
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push(PendingRule {
@@ -1063,10 +1226,14 @@ fn allow_is_delegated(
 #[lua_fn]
 fn register_command(
     lua: &Lua,
-    #[ctx] plugin: Arc<str>,
+    #[ctx] owner: crate::api::Owner,
     #[ctx] reach: PluginReach,
     spec: Table,
 ) -> LuaResult<()> {
+    let plugin = owner.name;
+    if let Some(error) = crate::role::current(lua).executor_gate("register_command") {
+        return Err(error);
+    }
     register_command_from_lua(lua, &spec, plugin, reach)
 }
 
@@ -1154,7 +1321,8 @@ async fn run_command(
 ///   content = "- Prefer **grep** over reading entire files.",
 /// })
 #[lua_fn]
-fn register_prompt_hint(lua: &Lua, #[ctx] plugin: Arc<str>, spec: Table) -> LuaResult<()> {
+fn register_prompt_hint(lua: &Lua, #[ctx] owner: crate::api::Owner, spec: Table) -> LuaResult<()> {
+    let plugin = owner.name;
     let slot: Slot = parse_slot(&spec)?;
     if slot.kind() == SlotKind::Singleton {
         return Err(mlua::Error::runtime(format!(
@@ -1208,7 +1376,11 @@ fn register_prompt_hint(lua: &Lua, #[ctx] plugin: Arc<str>, spec: Table) -> LuaR
 ///   content = "You help analyse information.\n{{tool_usage}}",
 /// })
 #[lua_fn]
-fn set_prompt(lua: &Lua, #[ctx] plugin: Arc<str>, spec: Table) -> LuaResult<()> {
+fn set_prompt(lua: &Lua, #[ctx] owner: crate::api::Owner, spec: Table) -> LuaResult<()> {
+    let plugin = owner.name;
+    if let Some(error) = crate::role::current(lua).executor_gate("set_prompt") {
+        return Err(error);
+    }
     let prompts = parse_prompt_field(&spec)?;
     let target = if spec.get::<LuaValue>("slot")?.is_nil() {
         if prompts.as_ref().is_none_or(|ids| ids.len() != 1) {
@@ -1326,9 +1498,9 @@ lua_table! {
     /// maki.api.register_tool({ name = "greet", ... })
     /// maki.api.register_prompt_hint({ slot = "tool_usage", content = "..." })
     /// ```
-    extend "maki.api" => pub(crate) fn add_tool_fns(pending: PendingTools, pending_rules: PendingRules, reach: PluginReach, plugin: Arc<str>, opts: PluginOpts), DOCS [
-        register_tool(pending, reach), register_permission_rule(pending_rules, reach), register_command(plugin, reach),
-        register_prompt_hint(plugin), register_options(plugin, opts), set_prompt(plugin),
+    extend "maki.api" => pub(crate) fn add_tool_fns(pending: PendingRegistrations, reach: PluginReach, owner: crate::api::Owner, opts: PluginOpts), DOCS [
+        register_tool(pending, reach, owner), register_permission_rule(pending, reach), register_command(owner, reach),
+        register_tool_view(pending, owner), register_prompt_hint(owner), register_options(owner, opts), set_prompt(owner),
         get_tools, get_tool,
         manual run_command,
     ]
@@ -1336,16 +1508,15 @@ lua_table! {
 
 pub(crate) fn create_api_table(
     lua: &Lua,
-    pending: PendingTools,
-    pending_rules: PendingRules,
+    pending: PendingRegistrations,
     reach: PluginReach,
-    plugin: Arc<str>,
+    owner: crate::api::Owner,
     opts: PluginOpts,
     ui_action_tx: Option<UnboundedSender<UiAction>>,
 ) -> LuaResult<Table> {
     let t = lua.create_table()?;
     run_command__register(&t, lua, ui_action_tx, reach.clone())?;
-    add_tool_fns(&t, lua, pending, pending_rules, reach, plugin, opts)?;
+    add_tool_fns(&t, lua, pending, reach, owner, opts)?;
     Ok(t)
 }
 
@@ -1931,6 +2102,12 @@ pub(crate) struct ToolCallReply {
 }
 
 impl ToolCallReply {
+    pub(crate) fn strip_display(&mut self) {
+        self.snapshot = None;
+        self.header = None;
+        self.live_buf = None;
+    }
+
     pub(crate) fn into_exec_result(self) -> ToolExecResult {
         let Self {
             result,

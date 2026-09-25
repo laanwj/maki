@@ -632,6 +632,8 @@ async fn system_prompt(
     let agent = try_pair!(dispatch_ctx(&ctx, "system_prompt"));
     let slots = Arc::clone(&agent.prompt_slots);
     let instructions_config = agent.config.instructions.clone();
+    let model = (*agent.model).clone();
+    let cwd_override = agent.cwd_override.clone();
     let filter = match opts.opt::<LuaValue>("tools")? {
         Some(tools) => match lua_to_json(&lua, &tools)? {
             defs @ JsonValue::Array(_) => {
@@ -649,7 +651,7 @@ async fn system_prompt(
         other => return Ok(err_pair(format!("unknown prompt_id: {other}"))),
     };
 
-    let vars = maki_agent::template::env_vars();
+    let vars = maki_agent::template::env_vars(cwd_override.as_deref());
     let instructions_val: LuaValue = opts.get("instructions")?;
     let instructions = match instructions_val {
         LuaValue::Boolean(true) => {
@@ -671,7 +673,12 @@ async fn system_prompt(
             .ok_or(NO_REGISTRY_ERR)
     );
     let slots = slots.for_tools(&registry, &filter);
-    Ok((Some(slots.render(prompt_id, &vars, &instructions)), None))
+    let rendered = if prompt_id == maki_agent::prompt::PromptId::System {
+        maki_agent::agent::build_system_prompt(&vars, &instructions, &slots, &model)
+    } else {
+        slots.render(prompt_id, &vars, &instructions)
+    };
+    Ok((Some(rendered), None))
 }
 
 /// Get the list of tool definitions for a given audience. Pass the result
@@ -759,7 +766,7 @@ async fn tools(
     };
     let filter = config_filter(base, &agent, model);
 
-    let vars = maki_agent::template::env_vars();
+    let vars = maki_agent::template::env_vars(agent.cwd_override.as_deref());
     let ctx_desc = DescriptionContext {
         filter: &filter,
         audience,
@@ -1328,7 +1335,12 @@ async fn session(
     // The array is the caller's, and the filter comes out of it, so whatever
     // the caller left out is also a name this session cannot dispatch or bind
     // inside its sandbox.
-    let tools = RequestTools::assembled(JsonValue::Array(tools_json), &agent_ctx.config, &model);
+    let tools = RequestTools::assembled_for(
+        JsonValue::Array(tools_json),
+        &agent_ctx.config,
+        &model,
+        audience,
+    );
     let system = system.unwrap_or_default();
     let context: RunContextBuilder =
         Arc::new(move |_, _| Box::pin(ready(RunContext::fixed(system.clone(), tools.clone()))));
@@ -1341,6 +1353,7 @@ async fn session(
             tool_output_lines: maki_config::ToolOutputLines::default(),
             permissions: Arc::clone(&agent_ctx.permissions),
             session_id: agent_ctx.session_id.clone(),
+            cwd_override: agent_ctx.cwd_override.clone(),
             // Once the call moves nobody watches its writes, so they honour
             // plan mode from then on, as other background work does.
             background_for: match (&agent_ctx.background_for, &agent_ctx.call) {

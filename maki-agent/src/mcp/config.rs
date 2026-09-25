@@ -1,9 +1,12 @@
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::error::McpError;
+use super::executor::{EXECUTOR_SERVER_NAME, EXECUTOR_SOCKET_ENV};
+use super::push::ExecutorPush;
 use crate::tools::is_builtin_tool;
 use maki_config::{GatedFile, ProjectConfig, expand_env, is_valid_server_name};
 use maki_storage::paths::expand_tilde;
@@ -90,11 +93,11 @@ impl std::fmt::Display for McpConfigErrors {
     }
 }
 
-fn default_true() -> bool {
+pub(crate) fn default_true() -> bool {
     true
 }
 
-fn default_timeout() -> u64 {
+pub(crate) fn default_timeout() -> u64 {
     DEFAULT_TIMEOUT_MS
 }
 
@@ -137,9 +140,11 @@ pub struct McpConfig {
     pub mcp: HashMap<String, RawServerConfig>,
     #[serde(skip)]
     pub origins: HashMap<String, PathBuf>,
+    #[serde(skip)]
+    pub executor_push: Option<ExecutorPush>,
 }
 
-#[derive(Deserialize, Clone)]
+#[derive(Debug, Deserialize, serde::Serialize, Clone)]
 pub struct RawServerConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -167,7 +172,7 @@ impl RawServerConfig {
     }
 }
 
-#[derive(Deserialize, Clone)]
+#[derive(Debug, Deserialize, serde::Serialize, Clone)]
 #[serde(untagged)]
 pub enum RawTransport {
     Stdio(RawStdioFields),
@@ -175,14 +180,14 @@ pub enum RawTransport {
     Socket { path: PathBuf },
 }
 
-#[derive(Deserialize, Clone)]
+#[derive(Debug, Deserialize, serde::Serialize, Clone)]
 pub struct RawStdioFields {
     pub command: Vec<String>,
     #[serde(default)]
     pub environment: HashMap<String, String>,
 }
 
-#[derive(Deserialize, Clone)]
+#[derive(Debug, Deserialize, serde::Serialize, Clone)]
 pub struct RawHttpFields {
     pub url: String,
     #[serde(default)]
@@ -209,7 +214,7 @@ pub struct ServerConfig {
 
 /// Without `client_id` the client is registered dynamically, so the
 /// `callback_*` fields still shape the redirect URI.
-#[derive(Deserialize, Clone, Debug, Default)]
+#[derive(Deserialize, serde::Serialize, Clone, Debug, Default)]
 pub struct OauthClientConfig {
     #[serde(default)]
     pub client_id: Option<String>,
@@ -230,7 +235,7 @@ pub struct OauthClientConfig {
     pub callback_scheme: CallbackScheme,
 }
 
-#[derive(Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Deserialize, serde::Serialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum CallbackScheme {
     #[default]
@@ -412,6 +417,70 @@ pub fn parse_server(
         always_load: server.always_load,
         transport,
     })
+}
+
+/// CLI wins over the environment. An empty environment value is absent.
+pub fn executor_socket_override(
+    cli: Option<PathBuf>,
+    environment: Option<OsString>,
+) -> Option<PathBuf> {
+    cli.or_else(|| {
+        environment
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+    })
+}
+
+pub fn executor_socket_override_from_env(cli: Option<PathBuf>) -> Option<PathBuf> {
+    executor_socket_override(cli, std::env::var_os(EXECUTOR_SOCKET_ENV))
+}
+
+/// Resolves split selection and materializes an override as an enabled socket
+/// entry. A reserved non-socket entry is never reinterpreted as another kind
+/// of executor transport, including when an override is present.
+pub fn prepare_executor_socket(
+    config: &mut McpConfig,
+    override_path: Option<PathBuf>,
+) -> Result<Option<PathBuf>, McpError> {
+    let configured = config.mcp.get(EXECUTOR_SERVER_NAME);
+    if let Some(configured) = configured
+        && !matches!(configured.transport, RawTransport::Socket { .. })
+    {
+        return Err(McpError::Config(format!(
+            "reserved MCP server {EXECUTOR_SERVER_NAME:?} must use a socket path"
+        )));
+    }
+    let Some(override_path) = override_path else {
+        return Ok(configured.filter(|entry| entry.enabled).and_then(|entry| {
+            match &entry.transport {
+                RawTransport::Socket { path } => Some(expand_tilde(path)),
+                _ => None,
+            }
+        }));
+    };
+    if override_path.as_os_str().is_empty() {
+        return Err(McpError::Config(
+            "executor socket override must not be empty".into(),
+        ));
+    }
+    let path = expand_tilde(&override_path);
+    match config.mcp.get_mut(EXECUTOR_SERVER_NAME) {
+        Some(entry) => {
+            entry.enabled = true;
+            entry.transport = RawTransport::Socket {
+                path: override_path,
+            };
+        }
+        None => {
+            config.mcp.insert(
+                EXECUTOR_SERVER_NAME.into(),
+                RawServerConfig::runtime(RawTransport::Socket {
+                    path: override_path,
+                }),
+            );
+        }
+    }
+    Ok(Some(path))
 }
 
 pub fn transport_kind(raw: &RawTransport) -> &'static str {
@@ -1060,5 +1129,71 @@ command = ["echo", "hello"]
         .unwrap();
         let cfg = read_config(&path).unwrap().unwrap();
         assert!(cfg.mcp.contains_key("valid"));
+    }
+
+    fn split_config(source: &str) -> McpConfig {
+        toml::from_str(source).unwrap()
+    }
+
+    #[test]
+    fn executor_cli_beats_environment() {
+        assert_eq!(
+            executor_socket_override(
+                Some(PathBuf::from("/cli.sock")),
+                Some(OsString::from("/environment.sock")),
+            ),
+            Some(PathBuf::from("/cli.sock"))
+        );
+        assert_eq!(
+            executor_socket_override(None, Some(OsString::from("/environment.sock"))),
+            Some(PathBuf::from("/environment.sock"))
+        );
+        assert_eq!(executor_socket_override(None, Some(OsString::new())), None);
+    }
+
+    #[test]
+    fn executor_override_synthesizes_or_replaces_only_a_socket_entry() {
+        let mut empty = McpConfig::default();
+        let selected = prepare_executor_socket(&mut empty, Some("/cli.sock".into()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected, PathBuf::from("/cli.sock"));
+        let entry = &empty.mcp[EXECUTOR_SERVER_NAME];
+        assert!(entry.enabled);
+        assert!(matches!(entry.transport, RawTransport::Socket { .. }));
+        assert!(!empty.origins.contains_key(EXECUTOR_SERVER_NAME));
+
+        let mut disabled =
+            split_config("[mcp.executor]\npath = \"/disabled.sock\"\nenabled = false\n");
+        assert_eq!(prepare_executor_socket(&mut disabled, None).unwrap(), None);
+        assert_eq!(
+            prepare_executor_socket(&mut disabled, Some("/override.sock".into())).unwrap(),
+            Some(PathBuf::from("/override.sock"))
+        );
+        assert!(disabled.mcp[EXECUTOR_SERVER_NAME].enabled);
+    }
+
+    #[test_case(None ; "without_override")]
+    #[test_case(Some(PathBuf::from("/override.sock")) ; "with_override")]
+    fn non_socket_reserved_executor_is_a_hard_error(override_path: Option<PathBuf>) {
+        for source in [
+            "[mcp.executor]\nurl = \"https://example.com/mcp\"\n",
+            "[mcp.executor]\ncommand = [\"maki\", \"serve\"]\n",
+        ] {
+            let mut config = split_config(source);
+            let error = prepare_executor_socket(&mut config, override_path.clone())
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("must use a socket path"), "{error}");
+        }
+    }
+
+    #[test]
+    fn enabled_config_socket_is_the_split_fallback() {
+        let mut config = split_config("[mcp.executor]\npath = \"/configured.sock\"\n");
+        assert_eq!(
+            prepare_executor_socket(&mut config, None).unwrap(),
+            Some(PathBuf::from("/configured.sock"))
+        );
     }
 }

@@ -17,13 +17,17 @@
 
 pub mod config;
 pub mod error;
+pub mod executor;
 pub mod oauth;
-mod protocol;
+pub mod push;
+pub mod resources;
 pub mod transport;
 
-pub use protocol::{
-    EXECUTOR_MAX_LINE_BYTES, INSTRUCTIONS_META_KEY, TOOL_OUTPUT_NOTIFICATION_METHOD,
-    ToolOutputParams, WORKSPACE_METHOD, WorkspaceResult,
+pub use executor::{
+    EXECUTOR_MAX_LINE_BYTES, EXECUTOR_SERVER_NAME, EXECUTOR_SOCKET_ENV, INSTRUCTIONS_META_KEY,
+    LOG_NOTIFICATION_METHOD, LogPayload, TOOL_OUTPUT_NOTIFICATION_METHOD,
+    TOOL_PROGRESS_NOTIFICATION_METHOD, ToolOutputParams, ToolProgressParams, WORKSPACE_METHOD,
+    WorkspaceResult,
 };
 
 use std::collections::hash_map::Entry;
@@ -34,26 +38,30 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use arc_swap::{ArcSwap, Guard};
-use maki_config::ProjectConfig;
+use maki_config::{Config, ProjectConfig, is_valid_server_name};
 use maki_providers::{AgentError, ContentBlock, DEFER_LOADING_KEY, Message, Model, Role};
 use maki_storage::blocking;
+use maki_storage::paths::expand_tilde;
 use rmcp::model::{ErrorCode, Prompt, PromptArgument, Resource, ResourceContents, Tool};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{oneshot, watch};
 use tokio::task::{JoinSet, spawn_blocking};
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 use tracing::{info, warn};
 
 use self::config::{
     McpConfig, McpConfigErrors, McpServerInfo, McpServerStatus, RawServerConfig, RawTransport,
-    ServerConfig, Transport, load_config, parse_server, transport_kind,
+    ServerConfig, Transport, load_config, parse_server, prepare_executor_socket, transport_kind,
 };
 use self::error::McpError;
-use self::transport::{McpTransport, PromptMessage, PromptRole, ToolReply};
+use self::transport::{
+    FlashSubscription, LogSubscription, McpTransport, NotificationGeneration,
+    NotificationSubscriptions, PromptMessage, PromptRole, RoutedToolCall, ToolReply,
+};
 use crate::McpPromptRef;
-use crate::tools::CallOrigin;
 use crate::tools::schema::sanitize_tool_input_schema;
+use crate::tools::{CallOrigin, ToolAudience, ToolFilter};
 use crate::types::TextOutput;
 
 const SEPARATOR: &str = ".";
@@ -103,12 +111,24 @@ pub fn is_wire_name(name: &str) -> bool {
     name.contains(WIRE_SEPARATOR)
 }
 const MCP_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+pub const EXECUTOR_READY_TIMEOUT: Duration = Duration::from_secs(15);
+const EXECUTOR_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const EXECUTOR_STATUS_POLL: Duration = Duration::from_millis(50);
+
+pub(crate) fn published_tool_name(server: &str, tool: &str) -> String {
+    if server == executor::EXECUTOR_SERVER_NAME {
+        tool.to_owned()
+    } else {
+        format!("{server}{SEPARATOR}{tool}")
+    }
+}
 
 struct McpToolDef {
     qualified_name: Arc<str>,
     raw_name: String,
     description: String,
     input_schema: Value,
+    audience: ToolAudience,
 }
 
 struct McpPromptDef {
@@ -178,12 +198,19 @@ impl ServerEntry {
         self.tools = tool_infos
             .into_iter()
             .filter(|info| {
-                if !config::is_valid_tool_name(&info.name) {
-                    warn!(tool = %info.name, server = %self.name, "skipping tool with invalid name");
+                let reserved_executor = is_executor(&self.name);
+                let valid_name = if reserved_executor {
+                    is_valid_executor_tool_name(&info.name)
+                } else {
+                    config::is_valid_tool_name(&info.name)
+                };
+                if !valid_name || (reserved_executor && info.name == TOOL_SEARCH_TOOL_NAME) {
+                    warn!(tool = %info.name, server = %self.name, "skipping tool with invalid or reserved name");
                     return false;
                 }
                 // Wire format is server__tool — check total length fits LLM API limits
-                let wire_len = self.name.len() + 2 + info.name.len();
+                let published = published_tool_name(&self.name, &info.name);
+                let wire_len = wire_tool_name(&published).len();
                 if wire_len > 64 {
                     warn!(
                         tool = %info.name,
@@ -195,13 +222,20 @@ impl ServerEntry {
                 }
                 true
             })
-            .map(|info| McpToolDef {
-                qualified_name: Arc::from(format!("{}{SEPARATOR}{}", self.name, info.name)),
-                raw_name: info.name.into_owned(),
-                description: info.description.unwrap_or_default().into_owned(),
-                input_schema: Value::Object(Arc::unwrap_or_clone(info.input_schema)),
+            .map(|info| {
+                let qualified_name = intern(published_tool_name(&self.name, &info.name));
+                let audience = tool_audience(&self.name, &qualified_name, &info);
+                McpToolDef {
+                    qualified_name,
+                    raw_name: info.name.into_owned(),
+                    description: info.description.unwrap_or_default().into_owned(),
+                    input_schema: Value::Object(Arc::unwrap_or_clone(info.input_schema)),
+                    audience,
+                }
             })
             .collect();
+        self.tools
+            .sort_by(|left, right| left.qualified_name.cmp(&right.qualified_name));
         self.prompts = prompt_infos
             .into_iter()
             .map(|info| McpPromptDef::from_info(&self.name, info))
@@ -214,14 +248,45 @@ impl ServerEntry {
 struct McpManagerInner {
     entries: Vec<ServerEntry>,
     generation: u64,
+    executor_push: Option<push::ExecutorPush>,
 }
 
 #[derive(Default)]
 struct ToolIndex {
+    split: bool,
     tools: HashMap<Arc<str>, ToolRef>,
     prompts: HashMap<String, PromptRef>,
     descriptors: Arc<[ToolDescriptor]>,
     transports: HashMap<Arc<str>, Arc<dyn McpTransport>>,
+}
+
+fn is_executor(name: &str) -> bool {
+    name == executor::EXECUTOR_SERVER_NAME
+}
+
+fn is_executor_core(server: &str, qualified_name: &str) -> bool {
+    is_executor(server) && !qualified_name.contains(SEPARATOR)
+}
+
+fn tool_audience(server: &str, qualified_name: &str, info: &Tool) -> ToolAudience {
+    if !is_executor_core(server, qualified_name) {
+        return ToolAudience::all();
+    }
+    match executor::ExecutorToolPolicy::from_tool(info) {
+        Ok(Some(policy)) => ToolAudience::from_bits_truncate(policy.audiences),
+        Ok(None) => ToolAudience::MODEL,
+        Err(error) => {
+            warn!(tool = %qualified_name, %error, "invalid executor tool audience");
+            ToolAudience::empty()
+        }
+    }
+}
+
+fn is_valid_executor_tool_name(name: &str) -> bool {
+    config::is_valid_tool_name(name)
+        || name.split_once(SEPARATOR).is_some_and(|(server, tool)| {
+            is_valid_server_name(server) && config::is_valid_tool_name(tool)
+        })
 }
 
 /// One published MCP tool. Wire name and search text are derived from
@@ -230,12 +295,21 @@ struct ToolIndex {
 struct ToolDescriptor {
     qualified_name: Arc<str>,
     always_load: bool,
+    deferrable: bool,
+    executor_core: bool,
+    audience: ToolAudience,
     definition: Value,
 }
 
 impl ToolDescriptor {
     fn wire_name(&self) -> &str {
         self.definition["name"].as_str().unwrap_or_default()
+    }
+
+    fn available_to(&self, audience: ToolAudience, filter: &ToolFilter) -> bool {
+        !self.executor_core
+            || ((audience == ToolAudience::all() || self.audience.contains(audience))
+                && filter.matches(self.wire_name()))
     }
 }
 
@@ -473,14 +547,34 @@ impl McpSession {
     /// deferred behind one `tool_search` catalog of names. Names already in
     /// the array are skipped.
     pub fn extend_tools(&self, tools: &mut Value, deferral: ToolDeferral) {
-        self.add_missing(tools, deferral, Arrival::WithFrame);
+        self.extend_tools_filtered(tools, deferral, ToolAudience::all(), &ToolFilter::All);
+    }
+
+    pub fn extend_tools_filtered(
+        &self,
+        tools: &mut Value,
+        deferral: ToolDeferral,
+        audience: ToolAudience,
+        filter: &ToolFilter,
+    ) {
+        self.add_missing(tools, deferral, Arrival::WithFrame, audience, filter);
     }
 
     /// Adds published tools the frame's array lacks, after everything it has,
     /// so every request stays a prefix of the next. Nothing is ever removed,
     /// and a tool whose server went away fails at dispatch.
     pub fn append_late_tools(&self, tools: &mut Value, deferral: ToolDeferral) {
-        self.add_missing(tools, deferral, Arrival::Late);
+        self.append_late_tools_filtered(tools, deferral, ToolAudience::all(), &ToolFilter::All);
+    }
+
+    pub fn append_late_tools_filtered(
+        &self,
+        tools: &mut Value,
+        deferral: ToolDeferral,
+        audience: ToolAudience,
+        filter: &ToolFilter,
+    ) {
+        self.add_missing(tools, deferral, Arrival::Late, audience, filter);
     }
 
     /// The one place MCP definitions enter a tool array, so a frame grows by
@@ -494,7 +588,14 @@ impl McpSession {
     /// as deferred entries, the only addition that keeps the cache and the
     /// thinking bound to the prefix. A late `always_load` tool joins that way
     /// too: in full it would cost both.
-    fn add_missing(&self, tools: &mut Value, deferral: ToolDeferral, arrival: Arrival) {
+    fn add_missing(
+        &self,
+        tools: &mut Value,
+        deferral: ToolDeferral,
+        arrival: Arrival,
+        audience: ToolAudience,
+        filter: &ToolFilter,
+    ) {
         let Some(arr) = tools.as_array_mut() else {
             debug_assert!(false, "tools must be a JSON array");
             return;
@@ -508,10 +609,12 @@ impl McpSession {
         for d in idx
             .descriptors
             .iter()
+            .filter(|d| d.available_to(audience, filter))
             .filter(|d| !existing.contains(d.wire_name()))
         {
-            let eager =
-                d.always_load && !(arrival == Arrival::Late && deferral == ToolDeferral::Native);
+            let eager = !d.deferrable
+                || (d.always_load
+                    && !(arrival == Arrival::Late && deferral == ToolDeferral::Native));
             if !defer || eager {
                 arr.push(d.definition.clone());
                 continue;
@@ -541,8 +644,18 @@ impl McpSession {
 
     /// Native deferral ignores the threshold, see [`Self::add_missing`].
     fn deferring(&self, idx: &ToolIndex, deferral: ToolDeferral) -> bool {
-        deferral == ToolDeferral::Native
-            || idx.descriptors.iter().filter(|d| !d.always_load).count() > self.handle.defer_tools
+        let executor_only = !idx.descriptors.is_empty()
+            && idx
+                .descriptors
+                .iter()
+                .all(|descriptor| !descriptor.deferrable);
+        (deferral == ToolDeferral::Native && !executor_only)
+            || idx
+                .descriptors
+                .iter()
+                .filter(|d| d.deferrable && !d.always_load)
+                .count()
+                > self.handle.defer_tools
     }
 
     /// The one writer of the loaded set. Returns the wire names for the
@@ -577,6 +690,23 @@ impl McpSession {
         origin: CallOrigin,
         deferral: ToolDeferral,
     ) -> Result<TextOutput, String> {
+        self.search_tools_filtered(
+            query,
+            origin,
+            deferral,
+            ToolAudience::all(),
+            &ToolFilter::All,
+        )
+    }
+
+    pub fn search_tools_filtered(
+        &self,
+        query: &str,
+        origin: CallOrigin,
+        deferral: ToolDeferral,
+        audience: ToolAudience,
+        filter: &ToolFilter,
+    ) -> Result<TextOutput, String> {
         let q = query.trim().to_lowercase();
         let tokens: Vec<&str> = q
             .split(|c: char| !c.is_alphanumeric())
@@ -590,6 +720,7 @@ impl McpSession {
             .descriptors
             .iter()
             .filter(|d| loadable(d, deferral))
+            .filter(|d| d.available_to(audience, filter))
             .filter_map(|d| {
                 let name = d.wire_name().to_lowercase();
                 let haystack = build_haystack(&d.definition);
@@ -665,14 +796,47 @@ impl McpSession {
     /// Every published tool's wire name, deferred ones included. Whoever
     /// enumerates callable names has to see past the `tool_search` catalog that
     /// `extend_tools` hides deferred tools behind.
+    pub fn is_executor_split(&self) -> bool {
+        self.handle.index.load().split
+    }
+
     pub fn wire_names(&self) -> Vec<String> {
+        self.wire_names_filtered(ToolAudience::all(), &ToolFilter::All)
+    }
+
+    pub fn wire_names_filtered(&self, audience: ToolAudience, filter: &ToolFilter) -> Vec<String> {
         self.handle
             .index
             .load()
             .descriptors
             .iter()
+            .filter(|d| d.available_to(audience, filter))
             .map(|d| d.wire_name().to_owned())
             .collect()
+    }
+
+    pub fn executor_tool_allowed(
+        &self,
+        qualified_name: &str,
+        audience: ToolAudience,
+        filter: &ToolFilter,
+    ) -> bool {
+        self.handle
+            .index
+            .load()
+            .descriptors
+            .iter()
+            .find(|d| d.qualified_name.as_ref() == qualified_name)
+            .is_none_or(|d| d.available_to(audience, filter))
+    }
+
+    pub fn is_executor_core_tool(&self, qualified_name: &str) -> bool {
+        self.handle
+            .index
+            .load()
+            .descriptors
+            .iter()
+            .any(|d| d.qualified_name.as_ref() == qualified_name && d.executor_core)
     }
 
     /// A deferred tool the model calls straight from the catalog is loaded
@@ -705,7 +869,7 @@ impl McpSession {
 /// that went out in full is harmless: the API is only referenced names the
 /// request still defers.
 fn loadable(d: &ToolDescriptor, deferral: ToolDeferral) -> bool {
-    !d.always_load || deferral == ToolDeferral::Native
+    d.deferrable && (!d.always_load || deferral == ToolDeferral::Native)
 }
 
 impl McpHandle {
@@ -756,6 +920,65 @@ impl McpHandle {
             (t.raw_name.clone(), Arc::clone(&t.transport))
         };
         transport.call_tool(&raw_name, args).await
+    }
+
+    /// Executor kernels carry conversation and output policy in maki.call.
+    /// Delegated server tools retain the ordinary server.tool route and shape.
+    pub async fn call_routed_tool(
+        &self,
+        qualified_name: &str,
+        args: &Value,
+        call: RoutedToolCall,
+    ) -> Result<ToolReply, McpError> {
+        let (raw_name, transport) = {
+            let idx = self.index.load();
+            let Some(route) = idx.tools.get(qualified_name) else {
+                return Err(McpError::UnknownTool {
+                    name: qualified_name.into(),
+                });
+            };
+            (route.raw_name.clone(), Arc::clone(&route.transport))
+        };
+        transport.call_tool_with_route(&raw_name, args, call).await
+    }
+
+    /// A frontend opts into only the standard logging messages that carry the
+    /// dedicated `{ "flash": "text" }` data object. Nothing is backlogged.
+    pub fn subscribe_flash(&self, server: &str) -> Option<FlashSubscription> {
+        self.index
+            .load()
+            .transports
+            .get(server)?
+            .notification_hub()
+            .map(|hub| hub.subscribe_flash())
+    }
+
+    pub fn watch_logs(&self, server: &str) -> Option<LogSubscription> {
+        self.index.load().transports.get(server)?.watch_logs()
+    }
+
+    pub fn notification_generation(&self, server: &str) -> Option<NotificationGeneration> {
+        let hub = self
+            .index
+            .load()
+            .transports
+            .get(server)?
+            .notification_hub()?;
+        Some(hub.generation())
+    }
+
+    pub fn watch_notifications(
+        &self,
+        server: &str,
+        logs: bool,
+    ) -> Option<NotificationSubscriptions> {
+        let hub = self
+            .index
+            .load()
+            .transports
+            .get(server)?
+            .notification_hub()?;
+        Some(NotificationSubscriptions::new(hub, logs))
     }
 
     pub async fn get_prompt(
@@ -878,6 +1101,200 @@ pub async fn start_connected(
         handle.ready().await;
     }
     (handle, config_errors)
+}
+
+/// Resolves split selection and builds the exact state the executor will load.
+/// An override replaces the reserved configured transport rather than merely
+/// selecting a different probe target.
+pub fn split_declaration(
+    cwd: &Path,
+    config: &Config,
+    project_config: &ProjectConfig,
+    cli_socket: Option<PathBuf>,
+) -> Result<Option<(PathBuf, push::ExecutorPush)>, McpError> {
+    let (mut mcp, _) = load_config(cwd, project_config.clone());
+    let Some(socket) = prepare_executor_socket(&mut mcp, cli_socket)? else {
+        return Ok(None);
+    };
+    reject_split_stdio(&mcp)?;
+    let push = push::build(config, project_config.is_trusted())?;
+    let mut mcp_origins: Vec<String> = mcp
+        .origins
+        .iter()
+        .map(|(name, path)| format!("{name}={}", path.display()))
+        .collect();
+    mcp_origins.sort();
+    let option_names: Vec<&str> = push.options.keys().map(String::as_str).collect();
+    info!(
+        socket = %socket.display(),
+        builtins = ?push.builtins,
+        options = ?option_names,
+        plugins = ?push.plugins.iter().map(|plugin| &plugin.name).collect::<Vec<_>>(),
+        mcp_origins = ?mcp_origins,
+        trusted = push.trusted,
+        "executor split configured"
+    );
+    Ok(Some((socket, push)))
+}
+
+/// The enabled configured executor socket, without applying an override.
+pub fn executor_socket(config: &McpConfig) -> Option<PathBuf> {
+    let entry = config.mcp.get(EXECUTOR_SERVER_NAME)?;
+    if !entry.enabled {
+        return None;
+    }
+    match &entry.transport {
+        RawTransport::Socket { path } => Some(expand_tilde(path)),
+        _ => None,
+    }
+}
+
+/// Explicit per-invocation selection wins over the configured reserved entry.
+pub fn executor_socket_path(override_path: Option<PathBuf>, config: &McpConfig) -> Option<PathBuf> {
+    override_path
+        .map(|path| expand_tilde(&path))
+        .or_else(|| executor_socket(config))
+}
+
+/// Bounded, configuration-free executor connection used before session resume.
+/// It deliberately sends neither an executor generation nor subscriptions.
+pub async fn probe_executor_workspace(path: &Path) -> Result<String, String> {
+    let socket = expand_tilde(path);
+    let config = ServerConfig {
+        name: EXECUTOR_SERVER_NAME.into(),
+        timeout: EXECUTOR_PROBE_TIMEOUT,
+        startup_timeout: EXECUTOR_PROBE_TIMEOUT,
+        always_load: true,
+        transport: Transport::Socket {
+            path: socket.clone(),
+        },
+    };
+    let connection = transport::connect(&config, None)
+        .await
+        .map_err(|error| format!("executor at {} did not answer: {error}", socket.display()))?;
+    let result = connection.workspace().await.map_err(|error| {
+        format!(
+            "executor workspace probe at {} failed: {error}",
+            socket.display()
+        )
+    });
+    connection.shutdown().await;
+    result
+}
+
+/// Waits for the published Running state, not merely the manager's global
+/// readiness signal, which may still describe a failed executor.
+pub async fn executor_ready(handle: &McpHandle, bounded_timeout: Duration) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + bounded_timeout;
+    loop {
+        let snapshot = handle.reader().load_full();
+        let entry = snapshot
+            .infos
+            .iter()
+            .find(|info| info.name == EXECUTOR_SERVER_NAME);
+        match entry.map(|info| &info.status) {
+            Some(McpServerStatus::Running)
+                if handle
+                    .index
+                    .load()
+                    .transports
+                    .contains_key(EXECUTOR_SERVER_NAME) =>
+            {
+                return Ok(());
+            }
+            Some(McpServerStatus::Failed(reason)) => {
+                return Err(format!("executor connection failed: {reason}"));
+            }
+            Some(McpServerStatus::NeedsAuth { .. }) => {
+                return Err("executor socket unexpectedly requested authentication".into());
+            }
+            Some(McpServerStatus::Disabled) => {
+                return Err("executor is disabled".into());
+            }
+            Some(McpServerStatus::Running | McpServerStatus::Connecting) | None => {}
+        }
+        let statuses = snapshot
+            .infos
+            .iter()
+            .map(|info| format!("{}: {:?}", info.name, info.status))
+            .collect::<Vec<_>>()
+            .join(", ");
+        drop(snapshot);
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(format!(
+                "executor did not become ready within {bounded_timeout:?}; MCP status: {statuses}"
+            ));
+        }
+        sleep(EXECUTOR_STATUS_POLL.min(deadline - now)).await;
+    }
+}
+
+/// Starts the brain side of a declared split. HTTP/OAuth servers remain owned
+/// by the brain; stdio servers are rejected before any connection is made.
+pub async fn start_brain(
+    cwd: &Path,
+    project_config: ProjectConfig,
+    push: Option<push::ExecutorPush>,
+    socket_override: Option<PathBuf>,
+) -> Result<(Option<McpHandle>, McpConfigErrors), McpError> {
+    let cwd = cwd.to_owned();
+    let (mut config, errors) = spawn_blocking(move || load_config(&cwd, project_config))
+        .await
+        .expect("MCP config load panicked");
+    let Some(_) = prepare_executor_socket(&mut config, socket_override)? else {
+        return Ok((start_with_config(config), errors));
+    };
+    reject_split_stdio(&config)?;
+    if let Some(entry) = config.mcp.get_mut(EXECUTOR_SERVER_NAME) {
+        entry.always_load = true;
+    }
+    config.executor_push = push;
+    Ok((start_with_config(config), errors))
+}
+
+fn reject_split_stdio(config: &McpConfig) -> Result<(), McpError> {
+    let mut stdio_names: Vec<String> = config
+        .mcp
+        .iter()
+        .filter(|(name, entry)| {
+            name.as_str() != EXECUTOR_SERVER_NAME
+                && matches!(entry.transport, RawTransport::Stdio(_))
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    stdio_names.sort();
+    if stdio_names.is_empty() {
+        return Ok(());
+    }
+    Err(McpError::Config(format!(
+        "stdio MCP servers are not supported in split mode ({}); use HTTP instead",
+        stdio_names.join(", ")
+    )))
+}
+
+/// `start_connected` semantics for ordinary servers, with an executor failure
+/// kept fatal instead of silently degrading to a tool-only brain.
+pub async fn start_connected_split(
+    cwd: &Path,
+    project_config: ProjectConfig,
+    split: Option<(PathBuf, push::ExecutorPush)>,
+) -> Result<(Option<McpHandle>, McpConfigErrors), String> {
+    let Some((socket, push)) = split else {
+        return Ok(start_connected(cwd, project_config).await);
+    };
+    let (handle, errors) = start_brain(cwd, project_config, Some(push), Some(socket))
+        .await
+        .map_err(|error| error.to_string())?;
+    let Some(handle) = handle else {
+        return Err("split mode is enabled but the executor was not configured".into());
+    };
+    if let Err(error) = executor_ready(&handle, EXECUTOR_READY_TIMEOUT).await {
+        handle.shutdown().await;
+        return Err(error);
+    }
+    handle.ready().await;
+    Ok((Some(handle), errors))
 }
 
 /// `start` plus servers declared at runtime. `mcp.toml` wins on name, so a
@@ -1029,11 +1446,13 @@ fn release_ready(inner: &McpManagerInner, ready: &mut Option<watch::Sender<()>>)
 }
 
 async fn handle_toggle(inner: &mut McpManagerInner, server_name: &str, enabled: bool) {
-    if let Some(path) = inner
-        .entries
-        .iter()
-        .find(|e| e.name == server_name)
-        .map(|e| e.origin.clone())
+    if server_name != executor::EXECUTOR_SERVER_NAME
+        && let Some(path) = inner
+            .entries
+            .iter()
+            .find(|e| e.name == server_name)
+            .map(|e| e.origin.clone())
+            .filter(|path| !path.as_os_str().is_empty())
     {
         let name = server_name.to_owned();
         if let Err(e) = spawn_blocking(move || config::persist_enabled(&path, &name, enabled))
@@ -1105,7 +1524,10 @@ async fn refresh_server(inner: &mut McpManagerInner, server_name: &str) -> Resul
         entry.clear_connection().await;
     }
 
-    let result = start_server(&config).await;
+    let executor_push = is_executor(&config.name)
+        .then_some(inner.executor_push.clone())
+        .flatten();
+    let result = start_server_with_push(&config, executor_push.as_ref()).await;
     apply_start_result(&mut inner.entries[idx], result, "refresh")?;
     info!(
         server = server_name,
@@ -1135,9 +1557,12 @@ struct StartResult {
     prompt_infos: Vec<Prompt>,
 }
 
-async fn start_server(config: &ServerConfig) -> Result<StartResult, McpError> {
+async fn start_server_with_push(
+    config: &ServerConfig,
+    executor_push: Option<&push::ExecutorPush>,
+) -> Result<StartResult, McpError> {
     let storage = maki_storage::StateDir::resolve().ok();
-    let connection = transport::connect(config, storage.as_ref()).await?;
+    let connection = transport::connect_with_push(config, storage.as_ref(), executor_push).await?;
     // Asymmetric on purpose: some servers leave `tools` out of their
     // capabilities yet serve tools/list fine, so always ask (fatal only when
     // tools were declared).
@@ -1170,6 +1595,7 @@ async fn start_server(config: &ServerConfig) -> Result<StartResult, McpError> {
 }
 
 fn parse_entries(config: McpConfig) -> McpManagerInner {
+    let executor_push = config.executor_push.clone();
     let origins = config.origins;
     let mut entries = Vec::with_capacity(config.mcp.len());
 
@@ -1204,6 +1630,7 @@ fn parse_entries(config: McpConfig) -> McpManagerInner {
     McpManagerInner {
         entries,
         generation: 0,
+        executor_push,
     }
 }
 
@@ -1221,8 +1648,14 @@ fn spawn_connects(
         .filter_map(|(i, e)| e.config.clone().map(|c| (i, c)))
         .map(|(i, config)| {
             let tx = tx.clone();
+            let executor_push = is_executor(&config.name)
+                .then_some(inner.executor_push.clone())
+                .flatten();
             async move {
-                let _ = tx.send((i, start_server(&config).await));
+                let _ = tx.send((
+                    i,
+                    start_server_with_push(&config, executor_push.as_ref()).await,
+                ));
             }
         })
         .collect()
@@ -1273,7 +1706,8 @@ fn publish(inner: &McpManagerInner, index: &ArcSwap<ToolIndex>, snapshot: &ArcSw
             && entry.status != McpServerStatus::Disabled
         {
             transports.insert(Arc::from(entry.name.as_str()), Arc::clone(transport));
-            let always_load = entry.config.as_ref().is_some_and(|c| c.always_load);
+            let executor = is_executor(&entry.name);
+            let always_load = executor || entry.config.as_ref().is_some_and(|c| c.always_load);
             for t in &entry.tools {
                 tools.insert(
                     Arc::clone(&t.qualified_name),
@@ -1284,8 +1718,11 @@ fn publish(inner: &McpManagerInner, index: &ArcSwap<ToolIndex>, snapshot: &ArcSw
                 );
                 let sanitized_schema = sanitize_tool_input_schema(t.input_schema.clone());
                 descriptors.push(ToolDescriptor {
+                    executor_core: is_executor_core(&entry.name, &t.qualified_name),
+                    audience: t.audience,
                     qualified_name: Arc::clone(&t.qualified_name),
                     always_load,
+                    deferrable: !executor,
                     definition: json!({
                         "name": wire_tool_name(&t.qualified_name),
                         "description": t.description,
@@ -1319,7 +1756,9 @@ fn publish(inner: &McpManagerInner, index: &ArcSwap<ToolIndex>, snapshot: &ArcSw
         });
     }
 
+    descriptors.sort_by(|left, right| left.wire_name().cmp(right.wire_name()));
     index.store(Arc::new(ToolIndex {
+        split: inner.entries.iter().any(|entry| is_executor(&entry.name)),
         tools,
         prompts,
         descriptors: descriptors.into(),
@@ -1353,6 +1792,7 @@ pub mod test_support {
         McpHandle, McpManagerInner, McpSession, McpSnapshot, McpToolDef, SEPARATOR, ServerEntry,
         ToolIndex, publish,
     };
+    use crate::tools::ToolAudience;
     use rmcp::model::{Resource, ResourceContents};
 
     /// Goes through the real `publish` path, so it cannot drift from how the
@@ -1365,8 +1805,27 @@ pub mod test_support {
         tools: &[(&str, &str)],
         transport: Arc<dyn McpTransport>,
     ) -> McpSession {
+        session_with_named_transport("stub", tools, transport)
+    }
+
+    pub fn executor_session_with_transport(
+        tools: &[(&str, &str)],
+        transport: Arc<dyn McpTransport>,
+    ) -> McpSession {
+        session_with_named_transport(super::EXECUTOR_SERVER_NAME, tools, transport)
+    }
+
+    pub fn stub_executor_session(tools: &[(&str, &str)]) -> McpSession {
+        session_with_named_transport(super::EXECUTOR_SERVER_NAME, tools, Arc::new(StubTransport))
+    }
+
+    fn session_with_named_transport(
+        name: &str,
+        tools: &[(&str, &str)],
+        transport: Arc<dyn McpTransport>,
+    ) -> McpSession {
         let entry = ServerEntry {
-            name: "stub".into(),
+            name: name.into(),
             config: None,
             transport_kind: "stub",
             origin: PathBuf::new(),
@@ -1382,6 +1841,7 @@ pub mod test_support {
                         .into(),
                     description: (*description).into(),
                     input_schema: json!({}),
+                    audience: ToolAudience::MODEL,
                 })
                 .collect(),
             prompts: Vec::new(),
@@ -1389,6 +1849,7 @@ pub mod test_support {
         let inner = McpManagerInner {
             entries: vec![entry],
             generation: 0,
+            executor_push: None,
         };
         let index = Arc::new(ArcSwap::from_pointee(ToolIndex::default()));
         let snapshot = Arc::new(ArcSwap::from_pointee(McpSnapshot::default()));
@@ -1403,6 +1864,83 @@ pub mod test_support {
             },
             &[],
         )
+    }
+
+    /// A session plus its manager state, so a test can publish an index
+    /// update the way a reconnect or a server refresh would.
+    pub struct TestSession {
+        pub session: McpSession,
+        inner: McpManagerInner,
+        index: Arc<ArcSwap<ToolIndex>>,
+        snapshot: Arc<ArcSwap<McpSnapshot>>,
+    }
+
+    pub fn test_session(tools: &[(&str, &str)]) -> TestSession {
+        let entry = ServerEntry {
+            name: "stub".into(),
+            config: None,
+            transport_kind: "stub",
+            origin: PathBuf::new(),
+            status: McpServerStatus::Running,
+            transport: Some(Arc::new(StubTransport)),
+            tools: tools
+                .iter()
+                .map(|(qualified, description)| McpToolDef {
+                    qualified_name: Arc::from(*qualified),
+                    raw_name: qualified
+                        .split_once(SEPARATOR)
+                        .map_or(*qualified, |(_, r)| r)
+                        .into(),
+                    description: (*description).into(),
+                    input_schema: json!({}),
+                    audience: ToolAudience::MODEL,
+                })
+                .collect(),
+            prompts: Vec::new(),
+        };
+        let inner = McpManagerInner {
+            entries: vec![entry],
+            generation: 0,
+            executor_push: None,
+        };
+        let index = Arc::new(ArcSwap::from_pointee(ToolIndex::default()));
+        let snapshot = Arc::new(ArcSwap::from_pointee(McpSnapshot::default()));
+        publish(&inner, &index, &snapshot);
+        let session = McpSession::new(
+            McpHandle {
+                cmd_tx: unbounded_channel().0,
+                index: Arc::clone(&index),
+                snapshot: Arc::clone(&snapshot),
+                defer_tools: usize::MAX,
+                ready_rx: watch::channel(()).1,
+            },
+            &[],
+        );
+        TestSession {
+            session,
+            inner,
+            index,
+            snapshot,
+        }
+    }
+
+    impl TestSession {
+        /// Publishes one more tool into the index, bumping the snapshot
+        /// generation, as a new server or a reload would.
+        pub fn add_tool(&mut self, qualified: &str) {
+            self.inner.entries[0].tools.push(McpToolDef {
+                qualified_name: Arc::from(qualified),
+                raw_name: qualified
+                    .split_once(SEPARATOR)
+                    .map_or(qualified, |(_, r)| r)
+                    .into(),
+                description: qualified.into(),
+                input_schema: json!({}),
+                audience: ToolAudience::MODEL,
+            });
+            self.inner.generation += 1;
+            publish(&self.inner, &self.index, &self.snapshot);
+        }
     }
 
     /// Fails every call with `UnknownTool`, which is how a test proves the call
@@ -1535,6 +2073,20 @@ pub fn kill_process_groups(pids: &[u32]) {
 #[cfg(not(unix))]
 pub fn kill_process_groups(_pids: &[u32]) {}
 
+/// Dedup cache for qualified MCP tool names. The set is bounded (finite per session)
+/// and `Arc<str>` means entries get freed when the cache drops, unlike the old `Box::leak`.
+fn intern(name: String) -> Arc<str> {
+    use std::sync::LazyLock;
+    static CACHE: LazyLock<Mutex<HashMap<String, Arc<str>>>> = LazyLock::new(Mutex::default);
+    let mut map = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = map.get(&name) {
+        return Arc::clone(existing);
+    }
+    let arc: Arc<str> = Arc::from(name.as_str());
+    map.insert(name, Arc::clone(&arc));
+    arc
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1607,6 +2159,7 @@ mod tests {
         let inner = McpManagerInner {
             entries: vec![entry],
             generation: 0,
+            executor_push: None,
         };
         let handle = McpHandle::for_test(unbounded_channel().0);
         publish(&inner, &handle.index, &handle.snapshot);
@@ -1755,6 +2308,7 @@ mod tests {
                 raw_name: "tool".into(),
                 description: String::new(),
                 input_schema: json!({}),
+                audience: ToolAudience::MODEL,
             }],
             prompts: Vec::new(),
         }
@@ -1787,6 +2341,7 @@ mod tests {
         let inner = McpManagerInner {
             entries,
             generation: 0,
+            executor_push: None,
         };
         let index = Arc::new(ArcSwap::from_pointee(ToolIndex::default()));
         let snapshot = Arc::new(ArcSwap::from_pointee(McpSnapshot::default()));
@@ -1799,6 +2354,58 @@ mod tests {
             ready_rx: watch::channel(()).1,
         };
         (inner, McpSession::new(handle, &[]))
+    }
+
+    #[test]
+    fn executor_socket_override_and_config_select_the_same_paths() {
+        let config = make_config(vec![
+            (
+                EXECUTOR_SERVER_NAME,
+                RawServerConfig::runtime(RawTransport::Socket {
+                    path: "/configured.sock".into(),
+                }),
+            ),
+            ("ordinary", stdio_raw(&["echo"])),
+        ]);
+        assert_eq!(executor_socket(&config), Some("/configured.sock".into()));
+        assert_eq!(
+            executor_socket_path(Some("/cli.sock".into()), &config),
+            Some("/cli.sock".into())
+        );
+        assert_eq!(
+            executor_socket_path(None, &config),
+            executor_socket(&config)
+        );
+    }
+
+    #[tokio::test]
+    async fn executor_ready_requires_running_and_a_published_transport() {
+        let entry = fake_entry(EXECUTOR_SERVER_NAME, FakeTransport::new());
+        let (_inner, session) = setup(vec![entry]);
+        executor_ready(&session, Duration::ZERO).await.unwrap();
+
+        let mut entry = fake_entry(EXECUTOR_SERVER_NAME, FakeTransport::new());
+        entry.transport = None;
+        entry.tools.clear();
+        let (_inner, session) = setup(vec![entry]);
+        let error = executor_ready(&session, Duration::ZERO).await.unwrap_err();
+        assert!(error.contains("did not become ready"), "{error}");
+        assert!(error.contains(EXECUTOR_SERVER_NAME), "{error}");
+    }
+
+    #[test_case(McpServerStatus::Failed("connection refused".into()), "connection refused" ; "failed_is_terminal")]
+    #[test_case(McpServerStatus::Connecting, "did not become ready" ; "connecting_times_out")]
+    #[test_case(McpServerStatus::Disabled, "disabled" ; "disabled_is_terminal")]
+    #[tokio::test]
+    async fn executor_ready_reports_the_actual_status(status: McpServerStatus, expected: &str) {
+        let mut entry = fake_entry(EXECUTOR_SERVER_NAME, FakeTransport::new());
+        entry.status = status;
+        if !entry.status.is_active() {
+            entry.clear_connection().await;
+        }
+        let (_inner, session) = setup(vec![entry]);
+        let error = executor_ready(&session, Duration::ZERO).await.unwrap_err();
+        assert!(error.contains(expected), "{error}");
     }
 
     #[test]
@@ -2039,6 +2646,7 @@ mod tests {
                 raw_name: format!("tool-{i}"),
                 description: String::new(),
                 input_schema: json!({}),
+                audience: ToolAudience::MODEL,
             })
             .collect();
         let (_inner, handle) = setup(vec![entry]);
@@ -2074,6 +2682,7 @@ mod tests {
             raw_name: raw.into(),
             description: description.into(),
             input_schema: schema,
+            audience: ToolAudience::MODEL,
         }
     }
 
@@ -2488,6 +3097,34 @@ mod tests {
         assert!(tools.as_array().unwrap().is_empty());
     }
 
+    #[tokio::test]
+    async fn reserved_executor_toggle_never_creates_or_persists_config() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("new-config-dir/mcp.toml");
+        let transport = FakeTransport::new();
+        let (mut inner, _handle) = setup(vec![fake_entry(
+            EXECUTOR_SERVER_NAME,
+            Arc::clone(&transport) as _,
+        )]);
+        inner.entries[0].origin = path.clone();
+
+        handle_toggle(&mut inner, EXECUTOR_SERVER_NAME, false).await;
+        let created = timeout(Duration::from_millis(100), async {
+            while !path.exists() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(
+            created.is_err(),
+            "executor toggle created {}",
+            path.display()
+        );
+        assert!(inner.entries[0].transport.is_none());
+        assert_eq!(inner.entries[0].status, McpServerStatus::Disabled);
+        assert_eq!(transport.shutdowns(), 1);
+    }
+
     /// Regression: the lock-free refactor fixed a case where `call_tool` held the inner read
     /// lock across the transport await, so any in-flight call blocked every publish behind it.
     /// The rendezvous here stays deterministic: the call signals on `call_entered`, the test
@@ -2521,6 +3158,7 @@ mod tests {
                 fake_entry("b", Arc::clone(&t2) as _),
             ],
             generation: 0,
+            executor_push: None,
         };
         let index = Arc::new(ArcSwap::from_pointee(ToolIndex::default()));
         let snapshot = Arc::new(ArcSwap::from_pointee(McpSnapshot::default()));
@@ -2556,6 +3194,7 @@ mod tests {
             McpManagerInner {
                 entries: entries.into(),
                 generation: 0,
+                executor_push: None,
             },
             Arc::new(ArcSwap::from_pointee(ToolIndex::default())),
             Arc::new(ArcSwap::from_pointee(McpSnapshot::default())),
@@ -2575,6 +3214,40 @@ mod tests {
         assert_eq!(doc["mcp"]["a"]["enabled"].as_bool(), Some(true));
         assert_eq!(doc["mcp"]["b"]["enabled"].as_bool(), Some(false));
         loop_task.await.unwrap();
+    }
+
+    #[test]
+    fn executor_core_tools_are_bare_sorted_and_never_deferred() {
+        let mut entry = fake_entry(EXECUTOR_SERVER_NAME, FakeTransport::new());
+        entry.tools = ["zeta", "alpha"]
+            .into_iter()
+            .map(|name| McpToolDef {
+                qualified_name: intern(published_tool_name(EXECUTOR_SERVER_NAME, name)),
+                raw_name: name.into(),
+                description: name.into(),
+                input_schema: json!({"type": "object"}),
+                audience: ToolAudience::MODEL,
+            })
+            .collect();
+        let (inner, session) = setup(vec![entry]);
+        assert_eq!(session.wire_names(), ["alpha", "zeta"]);
+        assert_eq!(session.resolve("executor.alpha"), None);
+        assert_eq!(session.resolve("alpha").as_deref(), Some("alpha"));
+
+        let (_, session) = setup(vec![inner.entries.into_iter().next().unwrap()]);
+        for deferral in [ToolDeferral::Client, ToolDeferral::Native] {
+            let mut tools = json!([]);
+            session.extend_tools(&mut tools, deferral);
+            assert_eq!(tool_names(&tools), ["alpha", "zeta"]);
+            assert!(!tool_names(&tools).contains(&TOOL_SEARCH_TOOL_NAME));
+            assert!(
+                tools
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|tool| { tool.get(DEFER_LOADING_KEY).is_none() })
+            );
+        }
     }
 
     #[test]

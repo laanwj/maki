@@ -232,6 +232,7 @@ impl Chat {
             AgentEvent::ToolOutput { id, content } => {
                 self.messages_panel.tool_output(&id, &content)
             }
+            AgentEvent::ToolProgress { .. } => {}
             AgentEvent::ToolDone(e) => {
                 self.running_calls.retain(|call| call.id != e.id);
                 self.messages_panel.tool_done(*e);

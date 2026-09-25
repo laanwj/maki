@@ -838,6 +838,9 @@ fn set(
     rhs: mlua::Function,
     opts: Option<Table>,
 ) -> LuaResult<()> {
+    if let Some(error) = crate::role::current(lua).executor_gate("maki.keymap.set") {
+        return Err(error);
+    }
     let modes = parse_modes(mode)?;
     let key = accept_key(&lhs)?;
     let buffer = parse_buffer(opts.as_ref())?;
@@ -895,6 +898,9 @@ fn del(
     lhs: String,
     opts: Option<Table>,
 ) -> LuaResult<()> {
+    if let Some(error) = crate::role::current(lua).executor_gate("maki.keymap.del") {
+        return Err(error);
+    }
     let modes = parse_modes(mode)?;
     let key = Key::parse(&lhs).map_err(mlua::Error::runtime)?;
     let buffer = parse_buffer(opts.as_ref())?;

@@ -35,7 +35,7 @@ use crate::prompt::ResolvedPrompts;
 use crate::tools::hook::Verdict;
 use crate::tools::{
     BackgroundFor, Deadline, FileAccess, LocalTools, NestedImages, ToolAudience, ToolContext,
-    ToolFilter, ToolOutputMode, ToolRegistry,
+    ToolOutputMode, ToolRegistry,
 };
 use crate::{
     AgentConfig, AgentError, AgentEvent, AgentInput, AgentMode, DoneReason, EventSender,
@@ -125,6 +125,7 @@ pub struct AgentParams {
     pub tool_output_lines: ToolOutputLines,
     pub permissions: Arc<PermissionManager>,
     pub session_id: Option<SessionRef>,
+    pub cwd_override: Option<String>,
     /// The chat session a plugin runs this agent for in the background, `None`
     /// for anything the user watches. Its file writes are denied while the
     /// chat plans, see [`crate::AgentSeed::background_write_block`]. Subagents
@@ -190,6 +191,7 @@ pub struct Agent<'h> {
     permissions: Arc<PermissionManager>,
     opts: RequestOptions,
     session_id: Option<SessionRef>,
+    cwd_override: Option<String>,
     background_for: BackgroundFor,
     /// The task whose tool call opened this run: `Some` only for a task
     /// child, whose hooks see it as `ctx.task_id`.
@@ -246,6 +248,7 @@ impl<'h> Agent<'h> {
             overflow_recoveries: 0,
             opts: RequestOptions::default(),
             session_id: params.session_id,
+            cwd_override: params.cwd_override,
             background_for: params.background_for,
             task_id: params.task_id,
             mailbox: params.mailbox,
@@ -314,6 +317,25 @@ impl<'h> Agent<'h> {
         self
     }
 
+    async fn with_executor_resources(&self, message: Message) -> Result<Message, AgentError> {
+        let (Some(session), Some(workspace)) = (&self.mcp, &self.cwd_override) else {
+            return Ok(message);
+        };
+        match self
+            .cancel
+            .race(crate::mcp::resources::attach_executor_resources(
+                session, workspace, message,
+            ))
+            .await
+        {
+            Err(_) => Err(AgentError::Cancelled),
+            Ok(Err(error)) => Err(AgentError::Config {
+                message: format!("executor attachment failed: {error}"),
+            }),
+            Ok(Ok(message)) => Ok(message),
+        }
+    }
+
     /// Cancellation is an ending, not a failure: it comes back as
     /// `Ok(DoneReason::Cancelled)` so callers only report real errors.
     pub async fn run(&mut self, input: AgentInput) -> Result<DoneReason, AgentError> {
@@ -360,11 +382,21 @@ impl<'h> Agent<'h> {
                     refreshed => refreshed?,
                 }
             }
-            let kept = kept.map(|text| {
-                self.history.offer_title_source(&message, &text);
-                prompt = Some(text.clone());
-                Message::user_with_images(text, images)
-            });
+            let kept = match kept {
+                Some(text) => {
+                    self.history.offer_title_source(&message, &text);
+                    prompt = Some(text.clone());
+                    let message = Message::user_with_images(text, images);
+                    match self.with_executor_resources(message).await {
+                        Err(AgentError::Cancelled) => {
+                            return self.finish(Err(AgentError::Cancelled));
+                        }
+                        Err(error) => return Err(error),
+                        Ok(message) => Some(message),
+                    }
+                }
+                None => None,
+            };
             self.land_input(preamble, kept, true)?;
         }
         let Some(message) = prompt else {
@@ -1144,12 +1176,12 @@ impl<'h> Agent<'h> {
     /// Fails closed: the filter is the frame's, and without one no tool may
     /// run under some other set. `true` when a call moved to the background.
     async fn process_tool_calls(&mut self, response: StreamResponse) -> Result<bool, AgentError> {
-        let filter = self
+        let tools = self
             .history
             .live_frame()
-            .map(|live| Arc::clone(live.tools.filter()))
+            .map(|live| live.tools.clone())
             .ok_or_else(no_frame)?;
-        let ctx = self.tool_context(filter);
+        let ctx = self.tool_context(tools);
         tool_dispatch::process_tool_calls(
             response,
             &mut self.recent_calls,
@@ -1160,13 +1192,14 @@ impl<'h> Agent<'h> {
         .await
     }
 
-    fn tool_context(&self, tool_filter: Arc<ToolFilter>) -> ToolContext {
+    fn tool_context(&self, tools: crate::tools::RequestTools) -> ToolContext {
         ToolContext {
             provider: Arc::clone(&self.provider),
             model: Arc::clone(&self.model),
             event_tx: self.event_tx.clone(),
             mode: self.mode.clone(),
             session_id: self.session_id.clone(),
+            cwd_override: self.cwd_override.clone(),
             background_for: self.background_for.clone(),
             task_id: self.task_id.clone(),
             context_size: self.gauge.size(),
@@ -1184,7 +1217,8 @@ impl<'h> Agent<'h> {
             mcp: self.mcp.clone(),
             deadline: Deadline::default(),
             config: self.config.clone(),
-            tool_filter,
+            tool_filter: Arc::clone(tools.filter()),
+            executor_filter: Arc::clone(tools.executor_filter()),
             tool_output_lines: self.tool_output_lines,
             output_mode: ToolOutputMode::Compact,
             permissions: Arc::clone(&self.permissions),
@@ -1196,7 +1230,7 @@ impl<'h> Agent<'h> {
             ledger: Arc::clone(&self.ledger),
             registry: Arc::clone(&self.registry),
             workflow: self.workflow,
-            audience: self.audience,
+            audience: tools.executor_audience(),
             local_tools: Arc::clone(&self.local_tools),
             live_sink: None,
             model_policy: Arc::clone(&self.model_policy),
@@ -1386,10 +1420,14 @@ impl<'h> Agent<'h> {
                     let kept = self
                         .filter_user_message(&input.message, input.images.len(), input.source)
                         .await?;
-                    let message = kept.map(|text| {
-                        self.history.offer_title_source(&input.message, &text);
-                        interrupt_message(text, input.images, input.source)
-                    });
+                    let message = match kept {
+                        Some(text) => {
+                            self.history.offer_title_source(&input.message, &text);
+                            let message = interrupt_message(text, input.images, input.source);
+                            Some(self.with_executor_resources(message).await?)
+                        }
+                        None => None,
+                    };
                     if message.is_some() {
                         self.mode = input.mode;
                         // The user spoke, so `agent.stop` gets its full
@@ -1473,6 +1511,7 @@ pub(crate) mod testing {
                 Arc::default(),
             )),
             session_id: None,
+            cwd_override: None,
             background_for: BackgroundFor::None,
             task_id: None,
             mailbox: None,
@@ -4893,13 +4932,23 @@ mod tests {
     fn tool_context_carries_the_session() {
         let mut history = History::new(Vec::new());
         let (mut agent, _event_rx) = make_agent(MockProvider::new(Vec::new()), &mut history);
-        assert_eq!(agent.tool_context(Arc::default()).session_id, None);
+        assert_eq!(
+            agent
+                .tool_context(crate::tools::RequestTools::default())
+                .session_id,
+            None
+        );
 
         let session: SessionRef = "01965087-4c71-7f00-8000-000000000000"
             .parse()
             .expect("valid session id");
         agent.session_id = Some(session.clone());
-        assert_eq!(agent.tool_context(Arc::default()).session_id, Some(session));
+        assert_eq!(
+            agent
+                .tool_context(crate::tools::RequestTools::default())
+                .session_id,
+            Some(session)
+        );
     }
 
     /// The dispatch hands the run's own gauge to the tool ctx, so a tool
@@ -4910,7 +4959,12 @@ mod tests {
         let mut history = History::new(Vec::new());
         let (agent, _event_rx) = make_agent(MockProvider::new(Vec::new()), &mut history);
         agent.gauge.record(USED);
-        assert_eq!(agent.tool_context(Arc::default()).context_size, USED);
+        assert_eq!(
+            agent
+                .tool_context(crate::tools::RequestTools::default())
+                .context_size,
+            USED
+        );
     }
 
     fn answer_only(

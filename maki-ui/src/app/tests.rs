@@ -5293,6 +5293,23 @@ fn cd_command_behavior() {
     assert!(flash.starts_with("cd: "), "error flash={flash:?}");
 }
 
+#[test]
+fn split_cd_is_refused_without_changing_brain_or_session_cwd() {
+    let mut app = test_app();
+    app.split_mode = true;
+    let process_cwd = env::current_dir().unwrap();
+    let session_cwd = app.state.session.cwd.clone();
+
+    app.execute_command(cmd("/cd /tmp"), 0);
+
+    assert_eq!(env::current_dir().unwrap(), process_cwd);
+    assert_eq!(app.state.session.cwd, session_cwd);
+    assert_eq!(
+        app.status_bar.flash_text(),
+        Some("/cd cannot change the fixed executor workspace in split mode")
+    );
+}
+
 /// Plugins that track the working directory retitle windows and rerun
 /// project detection on this event, so it has to fire only on a real move.
 #[test]

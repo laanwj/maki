@@ -126,6 +126,13 @@ impl StatusBar {
         self.flash.as_ref().map(|(s, _)| s.as_str())
     }
 
+    /// A split session names the executor workspace, not the brain's cwd.
+    pub(crate) fn set_workspace(&mut self, cwd: String) {
+        self.cwd_branch = collapse_home(&cwd);
+        self.branch_update_rx = None;
+        self._branch_watcher = None;
+    }
+
     pub fn refresh_cwd(&mut self) {
         self.cwd_branch = cwd_branch_label();
         (self.branch_update_rx, self._branch_watcher) = watch_branch().unzip();

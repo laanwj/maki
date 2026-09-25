@@ -355,6 +355,7 @@ impl World {
         let handles = AgentHandles::spawn(
             &model_slot,
             Resumed::fresh(),
+            None,
             AgentConfig::default(),
             ToolOutputLines::default(),
             &permissions,

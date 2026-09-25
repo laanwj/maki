@@ -20,7 +20,8 @@ pub use hook::{Authority, HookCall, HookStage, ToolHook, Verdict};
 pub use registry::{
     BoxFuture, ExecFuture, HeaderFuture, HeaderResult, MovedCall, MovedLand, ParseError,
     PermissionScopes, RegisteredTool, RegistryError, Tool, ToolAudience, ToolExecResult,
-    ToolInvocation, ToolReach, ToolRegistry, ToolSource,
+    ToolInvocation, ToolReach, ToolRegistry, ToolSource, ViewDone, ViewHook, ViewInstance,
+    ViewRegistration, ViewStart, ViewStartOutcome,
 };
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::UnboundedSender;
@@ -89,7 +90,8 @@ impl CallOrigin {
 }
 
 /// Result presentation, independent of tool visibility and history ownership.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ToolOutputMode {
     #[default]
     Full,
@@ -189,6 +191,8 @@ impl ToolFilter {
 pub struct RequestTools {
     definitions: Value,
     filter: Arc<ToolFilter>,
+    executor_filter: Arc<ToolFilter>,
+    executor_audience: ToolAudience,
 }
 
 impl Default for RequestTools {
@@ -196,6 +200,8 @@ impl Default for RequestTools {
         Self {
             definitions: Value::Array(Vec::new()),
             filter: Arc::default(),
+            executor_filter: Arc::default(),
+            executor_audience: ToolAudience::MAIN,
         }
     }
 }
@@ -243,21 +249,32 @@ impl RequestTools {
             .await;
         Self {
             definitions,
-            filter: Arc::new(filter),
+            filter: Arc::new(filter.clone()),
+            executor_filter: Arc::new(filter),
+            executor_audience: ToolAudience::MAIN,
         }
     }
 
     /// For an array the host built itself, like a Lua subagent publishing what
     /// its caller picked. The filter is read back off that array, so the names
     /// the model was shown and the names a script may reach are one set, and
-    /// the caller's `only`/`except` never has to be passed twice. MCP names are
-    /// never matched against this filter and stay reachable.
+    /// the caller's `only`/`except` never has to be passed twice. Ordinary MCP names stay reachable;
+    /// executor cores use the parent's independent config policy.
     ///
     /// An array nobody can read a name out of says nothing about intent, so it
     /// falls back to the config's filter instead of an `Only` of nothing that
     /// would leave the session unable to do anything. An array that is
     /// genuinely empty is an answer, and is kept as one.
     pub fn assembled(definitions: Value, config: &AgentConfig, model: &Model) -> Self {
+        Self::assembled_for(definitions, config, model, ToolAudience::MAIN)
+    }
+
+    pub fn assembled_for(
+        definitions: Value,
+        config: &AgentConfig,
+        model: &Model,
+        executor_audience: ToolAudience,
+    ) -> Self {
         let published: Option<Vec<String>> = definitions.as_array().and_then(|defs| {
             let names: Vec<String> = defs
                 .iter()
@@ -272,6 +289,8 @@ impl RequestTools {
         Self {
             definitions,
             filter: Arc::new(filter),
+            executor_filter: Arc::new(ToolFilter::from_config(config, model, &[])),
+            executor_audience,
         }
     }
 
@@ -281,6 +300,14 @@ impl RequestTools {
 
     pub fn filter(&self) -> &Arc<ToolFilter> {
         &self.filter
+    }
+
+    pub fn executor_filter(&self) -> &Arc<ToolFilter> {
+        &self.executor_filter
+    }
+
+    pub fn executor_audience(&self) -> ToolAudience {
+        self.executor_audience
     }
 }
 
@@ -314,6 +341,8 @@ pub const VIEW_IMAGE_TOOL_NAME: &str = "view_image";
 pub const WRITE_TOOL_NAME: &str = "write";
 
 pub(crate) const PLAN_WRITE_RESTRICTED: &str = "write restricted to plan file in plan mode";
+pub const PLAN_WRITE_TOOLS_ONLY: &str =
+    "plan mode is read-only; use plan_write or plan_edit for the plan";
 /// Whole seconds as `1h1m1s`. Hours are the largest unit, so a day reads `24h`.
 pub fn compact_duration(secs: u64) -> String {
     COMPACT_DURATION.unsigned_duration_to_string(&Duration::from_secs(secs))
@@ -397,6 +426,9 @@ pub struct ToolContext {
     /// so a tool can always tell which conversation it is serving. `None`
     /// when there is no session at all, like the `maki index` one-shot.
     pub session_id: Option<SessionRef>,
+    /// Model-facing workspace wording in split mode. Tool paths still resolve
+    /// in the host process unless dispatch is remote.
+    pub cwd_override: Option<String>,
     /// See [`crate::AgentParams::background_for`]. Every nested call clones
     /// this context, so batch and code_execution children carry it too.
     pub background_for: BackgroundFor,
@@ -436,6 +468,7 @@ pub struct ToolContext {
     pub deadline: Deadline,
     pub config: AgentConfig,
     pub tool_filter: Arc<ToolFilter>,
+    pub executor_filter: Arc<ToolFilter>,
     pub tool_output_lines: ToolOutputLines,
     pub output_mode: ToolOutputMode,
     pub permissions: Arc<PermissionManager>,
@@ -696,6 +729,7 @@ pub fn interpreter_ctx(
         event_tx: event_tx.clone(),
         mode: mode.clone(),
         session_id: None,
+        cwd_override: None,
         background_for: BackgroundFor::None,
         task_id: None,
         tool_use_id: None,
@@ -714,6 +748,7 @@ pub fn interpreter_ctx(
         deadline: Deadline::default(),
         config: AgentConfig::default(),
         tool_filter: Arc::default(),
+        executor_filter: Arc::default(),
         tool_output_lines: ToolOutputLines::default(),
         output_mode: ToolOutputMode::Full,
         permissions,
@@ -933,6 +968,7 @@ pub mod test_support {
         };
         AgentSeed::new(
             SessionRef::from(id),
+            None,
             Arc::new(ArcSwap::from_pointee(slot)),
             AgentConfig::default(),
             ToolOutputLines::default(),
@@ -1017,6 +1053,27 @@ mod tests {
         let tools = RequestTools::assembled(definitions, &AgentConfig::default(), &model);
         assert_eq!(tools.filter().matches(READ_TOOL_NAME), read_matches);
         assert_eq!(tools.filter().matches(WRITE_TOOL_NAME), write_matches);
+    }
+
+    #[test]
+    fn assembled_keeps_executor_policy_separate_from_local_definitions() {
+        let model = Model::from_spec(TEST_MODEL_SPEC).unwrap();
+        let config = AgentConfig {
+            allowed_tools: vec![READ_TOOL_NAME.into()],
+            ..Default::default()
+        };
+        let tools = RequestTools::assembled_for(
+            serde_json::json!([{ TOOL_NAME_FIELD: BASH_TOOL_NAME }]),
+            &config,
+            &model,
+            ToolAudience::GENERAL_SUB,
+        );
+
+        assert!(tools.filter().matches(BASH_TOOL_NAME));
+        assert!(!tools.filter().matches(READ_TOOL_NAME));
+        assert!(tools.executor_filter().matches(READ_TOOL_NAME));
+        assert!(!tools.executor_filter().matches(WRITE_TOOL_NAME));
+        assert_eq!(tools.executor_audience(), ToolAudience::GENERAL_SUB);
     }
 
     #[test_case(true  ; "vision_model_keeps_view_image")]

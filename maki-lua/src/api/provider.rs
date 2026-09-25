@@ -457,8 +457,9 @@ fn get_json(
         let url = target_url(base_url.as_deref(), &target);
         let (headers, egress) = (headers.clone(), egress.clone());
         async move {
+            let policy = net::PrivatePolicy::of_role(crate::role::current(&lua));
             let fetched = match url? {
-                Some(url) => fetch_json(&url, headers, egress).await,
+                Some(url) => fetch_json(&url, headers, egress, policy).await,
                 None => Err(AgentError::Config {
                     message: format!("{GET_JSON} {target}: {NO_ORIGIN}"),
                 }),
@@ -492,13 +493,14 @@ async fn fetch_json(
     url: &str,
     headers: Vec<(String, String)>,
     egress: NetEgress,
+    policy: net::PrivatePolicy,
 ) -> Result<Value, AgentError> {
     let ResponseData {
         body,
         status,
         headers,
         ..
-    } = net::provider_get(url, headers, egress)
+    } = net::provider_get(url, headers, egress, policy)
         .await
         .map_err(|error| match error {
             NetError::Transport(error) | NetError::Read(error) => AgentError::from(error),

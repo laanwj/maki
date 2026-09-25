@@ -771,6 +771,11 @@ pub enum AgentEvent {
         id: String,
         content: String,
     },
+    /// Structured progress for a running tool, independent of text chunks.
+    ToolProgress {
+        id: String,
+        payload: serde_json::Value,
+    },
     ToolDone(Box<ToolDoneEvent>),
     /// A running top-level call gained (`true`) or lost a background hook, so
     /// a Ctrl+B press would move it now.

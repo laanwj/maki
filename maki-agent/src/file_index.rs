@@ -812,59 +812,56 @@ impl FileIndex {
     /// when they were not asked for.
     pub fn query(&self, request: &FileQuery<'_>, cancel: &AtomicBool) -> Option<Ranked> {
         let corpus = self.corpus();
-        let answer = |items: Vec<FileMatch>| Ranked {
+        let items = rank_paths(corpus.iter(), request, cancel)?;
+        Some(Ranked {
             items,
             complete: corpus.complete,
             crashed: corpus.crashed,
             truncated: corpus.truncated,
-        };
-        if request.limit == 0 {
-            return Some(answer(Vec::new()));
-        }
-        let pattern = file_pattern(request.query);
-        let mut matcher = Matcher::new(FILE_MATCH_CONFIG);
-        let mut buf = Vec::new();
-        // nucleo scores and sorts nothing at all for an empty pattern: its
-        // snapshot is the order the paths were injected in. Ranking one by
-        // haystack length here would put a plugin and the picker in a
-        // different order before the user has typed anything.
-        let sorted = !pattern.atoms.is_empty();
-        // What nucleo sorts a snapshot by: the best score first, and a tie
-        // broken by the shorter haystack and then by insertion order. Short
-        // queries tie constantly, so score alone is not the same ranking.
-        let rank = |score: u32, units: usize| match sorted {
-            true => (Reverse(score), units),
-            false => (Reverse(score), 0),
-        };
-        let mut best: Vec<((Reverse<u32>, usize), &str)> = Vec::with_capacity(request.limit);
+        })
+    }
+}
 
-        for (n, path) in corpus.iter().enumerate() {
-            if n % CANCEL_EVERY == 0 && cancel.load(Ordering::Relaxed) {
-                return None;
-            }
-            let haystack = file_haystack(path, &mut buf);
-            let Some(score) = pattern.score(haystack, &mut matcher) else {
-                continue;
-            };
-            let key = rank(score, haystack.len());
-            if best.len() == request.limit && key >= best[request.limit - 1].0 {
-                continue;
-            }
-            // Past the last entry that ranks the same, since walk order is
-            // insertion order and nucleo's last tie break is insertion order.
-            let at = best.partition_point(|(ranked, _)| *ranked <= key);
-            best.insert(at, (key, path));
-            best.truncate(request.limit);
-        }
-        // The loop only looks every `CANCEL_EVERY` entries and a small corpus
-        // never looks twice, so the promise that a superseded caller gets
-        // nothing is only kept if the last word is here.
-        if cancel.load(Ordering::Relaxed) {
+pub fn rank_paths<'a>(
+    paths: impl IntoIterator<Item = &'a str>,
+    request: &FileQuery<'_>,
+    cancel: &AtomicBool,
+) -> Option<Vec<FileMatch>> {
+    if request.limit == 0 {
+        return Some(Vec::new());
+    }
+    let pattern = file_pattern(request.query);
+    let mut matcher = Matcher::new(FILE_MATCH_CONFIG);
+    let mut buf = Vec::new();
+    let sorted = !pattern.atoms.is_empty();
+    let rank = |score: u32, units: usize| match sorted {
+        true => (Reverse(score), units),
+        false => (Reverse(score), 0),
+    };
+    let mut best: Vec<((Reverse<u32>, usize), &str)> = Vec::with_capacity(request.limit);
+
+    for (n, path) in paths.into_iter().enumerate() {
+        if n % CANCEL_EVERY == 0 && cancel.load(Ordering::Relaxed) {
             return None;
         }
-        let mut indices = Vec::new();
-        let items = best
-            .into_iter()
+        let haystack = file_haystack(path, &mut buf);
+        let Some(score) = pattern.score(haystack, &mut matcher) else {
+            continue;
+        };
+        let key = rank(score, haystack.len());
+        if best.len() == request.limit && key >= best[request.limit - 1].0 {
+            continue;
+        }
+        let at = best.partition_point(|(ranked, _)| *ranked <= key);
+        best.insert(at, (key, path));
+        best.truncate(request.limit);
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    let mut indices = Vec::new();
+    Some(
+        best.into_iter()
             .map(|(_, path)| FileMatch {
                 highlights: match request.highlights {
                     true => {
@@ -877,9 +874,8 @@ impl FileIndex {
                 },
                 path: path.to_owned(),
             })
-            .collect();
-        Some(answer(items))
-    }
+            .collect(),
+    )
 }
 
 /// One reader's interest in a walk, handed out by [`FileIndex::reader`].

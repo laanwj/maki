@@ -135,6 +135,54 @@ pub const DEFAULT_BUILTINS: &[&str] = &[
     "write",
 ];
 
+/// Bundled work that remains in the brain when execution is split out.
+pub const BRAIN_ROLE_BUILTINS: &[&str] = &[
+    "batch",
+    "completion",
+    "memory",
+    "question",
+    "sessions",
+    "skill",
+    "task",
+    "thinking",
+    "todo_write",
+    "websearch",
+];
+
+pub fn is_brain_role_builtin(name: &str) -> bool {
+    BRAIN_ROLE_BUILTINS.contains(&name) || PROVIDER_BUILTINS.contains(&name)
+}
+
+/// Metadata on a pushed single-file plugin, declared in its leading comments.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PluginAnnotations {
+    pub permissions: Vec<String>,
+}
+
+pub fn parse_plugin_annotations(source: &str) -> PluginAnnotations {
+    let mut out = PluginAnnotations::default();
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || (trimmed.starts_with("--") && !trimmed.starts_with("---@")) {
+            continue;
+        }
+        let Some(annotation) = trimmed.strip_prefix("---@") else {
+            break;
+        };
+        if let Some(rest) = annotation.strip_prefix("permissions")
+            && (rest.is_empty() || rest.starts_with(' '))
+        {
+            out.permissions = rest
+                .split(',')
+                .map(str::trim)
+                .filter(|permission| !permission.is_empty())
+                .map(str::to_owned)
+                .collect();
+        }
+    }
+    out
+}
+
 /// The [`DEFAULT_BUILTINS`] that declare a provider and register no tool, so
 /// their names stay free for MCP servers and are not valid tool names.
 pub const PROVIDER_BUILTINS: &[&str] = &[
@@ -1751,7 +1799,7 @@ pub struct NetConfig {
         ty = "string[]",
         default = "Vec::new()",
         default_doc = "[]",
-        desc = "Hosts allowed to resolve to a private or loopback address, as `host`, `host:port`, or a CIDR range. Plain `http://` is kept for them instead of being upgraded to `https://`"
+        desc = "Hosts allowed to resolve to a private or loopback address, as `host`, `host:port`, or a CIDR range. Plain `http://` is kept for them instead of being upgraded to `https://`. An executor-side split host never refuses private addresses, so it needs no entries"
     )]
     pub allowed_private_hosts: Vec<String>,
 }

@@ -155,7 +155,11 @@ impl AgentHandles {
     /// setting never has to remember to.
     pub(crate) fn publish_chat_settings(&self, app: &App) {
         if let Some(seed) = self.mailbox.seed() {
-            seed.set_chat_settings(app.request_options(), &app.agent_mode());
+            seed.set_chat_settings(
+                app.request_options(),
+                &app.agent_mode(),
+                app.state.plan.path(),
+            );
         }
     }
 
@@ -603,6 +607,7 @@ mod tests {
             input: AgentInput {
                 message: text.into(),
                 mode: AgentMode::default(),
+                plan_path: None,
                 images: Vec::new(),
                 preamble: Vec::new(),
                 earlier: Vec::new(),

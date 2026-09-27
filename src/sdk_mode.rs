@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::mem;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -574,6 +574,7 @@ impl Permissions {
 struct Shared {
     model: Model,
     permission_mode: PermissionMode,
+    plan_path: Option<PathBuf>,
     /// When the turn the next result answers started: the prompt that sent
     /// it, or the first event of a turn nobody prompted. Taken by the result.
     turn_start: Option<Instant>,
@@ -602,11 +603,22 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
         project_config,
     } = params;
     cli.warn_ignored_flags();
+    let restored_plan_path = resumed
+        .session
+        .as_ref()
+        .and_then(|session| session.meta.plan_path.as_deref())
+        .map(PathBuf::from);
     let permission_mode = PermissionMode::resolve(cli.permission_mode.as_deref(), cli.yolo);
     let interrupt = Interrupt::install();
     let stop = interrupt.stop();
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
+    let plan_path = restored_plan_path.or_else(|| {
+        permission_mode
+            .agent_mode(&cwd)
+            .plan_path()
+            .map(Path::to_path_buf)
+    });
     let cwd_override = executor.is_some().then_some(session_cwd.clone());
 
     let (mcp_handle, mcp_config_errors) =
@@ -669,12 +681,14 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
     let shared = Arc::new(Mutex::new(Shared {
         model: startup_model.clone(),
         permission_mode,
+        plan_path,
         turn_start: None,
         permissions: Permissions::new(handle.answer_tx.clone()),
     }));
 
     let snapshot = HeadlessSnapshot::default();
     let shared_for_mode = Arc::clone(&shared);
+    let shared_for_plan = Arc::clone(&shared);
     snapshot.install(
         &lua_handle,
         HeadlessMeta {
@@ -686,6 +700,14 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
         move || match shared_for_mode.lock().unwrap().permission_mode {
             PermissionMode::Plan => MODE_PLAN,
             _ => MODE_BUILD,
+        },
+        move || {
+            shared_for_plan
+                .lock()
+                .unwrap()
+                .plan_path
+                .as_ref()
+                .map(|path| path.display().to_string())
         },
     );
 
@@ -736,13 +758,20 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
                     shared.turn_start.get_or_insert_with(Instant::now);
                     shared.permission_mode
                 };
-                let input = AgentInput::from_defaults(
+                let mut input = AgentInput::from_defaults(
                     prompt,
                     mode.agent_mode(&cwd),
                     images,
                     defaults,
                     InputSource::Headless,
                 );
+                {
+                    let mut shared = shared.lock().unwrap();
+                    if let Some(path) = input.mode.plan_path() {
+                        shared.plan_path = Some(path.to_path_buf());
+                    }
+                    input.plan_path.clone_from(&shared.plan_path);
+                }
                 if handle.input_tx.send(input.into()).is_err() {
                     break;
                 }
@@ -919,8 +948,14 @@ async fn handle_control_request(
             let mode_str = cr.request.extra.get("mode").and_then(Value::as_str);
             match mode_str.and_then(PermissionMode::parse) {
                 Some(mode) => {
-                    shared.lock().unwrap().permission_mode = mode;
-                    handle.switch_mode(mode.agent_mode(cwd));
+                    let agent_mode = mode.agent_mode(cwd);
+                    let mut shared = shared.lock().unwrap();
+                    shared.permission_mode = mode;
+                    if let Some(path) = agent_mode.plan_path() {
+                        shared.plan_path = Some(path.to_path_buf());
+                    }
+                    drop(shared);
+                    handle.switch_mode(agent_mode);
                     writer.emit_control_response(&cr.request_id, ok, None)
                 }
                 None => writer.emit_control_response(
@@ -1775,6 +1810,7 @@ mod tests {
             shared: Arc::new(Mutex::new(Shared {
                 model: Model::from_spec(TEST_MODEL_SPEC).unwrap(),
                 permission_mode,
+                plan_path: None,
                 turn_start: None,
                 permissions: Permissions::new(answer_tx),
             })),

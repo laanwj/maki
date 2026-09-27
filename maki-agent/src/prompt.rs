@@ -18,6 +18,7 @@ pub trait ValidNames: IntoEnumIterator + std::fmt::Display {
 
 pub const SYSTEM_PROMPT: &str = include_str!("prompts/system.md");
 pub const PLAN_PROMPT: &str = include_str!("prompts/plan.md");
+pub const PLAN_TOOLS_PROMPT: &str = include_str!("prompts/plan_tools.md");
 pub const RESEARCH_PROMPT: &str = include_str!("prompts/research.md");
 pub const GENERAL_PROMPT: &str = include_str!("prompts/general.md");
 pub const COMPACTION_SYSTEM: &str = include_str!("prompts/compaction.md");
@@ -213,6 +214,15 @@ impl ResolvedPrompts {
 
     /// Static authored policy, in catalogue order. Lengths prevent text or
     /// delimiters in content from making distinct policies share a key.
+    pub fn render_plan(&self, path: &std::path::Path, tools_own_file: bool) -> String {
+        let vars = Vars::new().set("{plan_path}", path.display().to_string());
+        if tools_own_file && !self.has_template(PromptId::Plan) {
+            vars.apply(PLAN_TOOLS_PROMPT).into_owned()
+        } else {
+            self.render(PromptId::Plan, &vars, "")
+        }
+    }
+
     pub fn policy_key(&self) -> String {
         let mut key = String::new();
         for prompt in [PromptId::System, PromptId::Plan] {

@@ -97,7 +97,7 @@ fn adopt_chat_settings(seed: Option<&AgentSeed>, input: &AgentInput) {
             fast: input.fast,
             ..Default::default()
         };
-        seed.set_chat_settings(opts, &input.mode);
+        seed.set_chat_settings(opts, &input.mode, input.plan_path.as_deref());
     }
 }
 
@@ -275,6 +275,7 @@ fn woken_input(like: &AgentInput) -> AgentInput {
     AgentInput {
         message: String::new(),
         mode: like.mode.clone(),
+        plan_path: like.plan_path.clone(),
         images: Vec::new(),
         preamble: Vec::new(),
         earlier: Vec::new(),
@@ -498,7 +499,11 @@ impl InteractiveHandle {
     /// the input ended runs in the new mode.
     pub fn switch_mode(&self, mode: AgentMode) {
         if let Some(seed) = AgentSeed::live(self.session_id.id()) {
-            seed.set_chat_settings(seed.chat_opts(), &mode);
+            let associated = match mode {
+                AgentMode::Plan(_) => None,
+                AgentMode::Build => seed.plan_path(),
+            };
+            seed.set_chat_settings(seed.chat_opts(), &mode, associated.as_deref());
         }
         let _ = self.mode_tx.send(mode);
     }
@@ -1803,6 +1808,19 @@ mod tests {
 
         keep_alive.follow(&woken);
         assert!(keep_alive.next_input().await.is_none(), "{ENDS_WHEN_IDLE}");
+    }
+
+    #[test]
+    fn woken_input_keeps_the_associated_plan_in_build_mode() {
+        const ASSOCIATED_PLAN: &str = "/plans/implementing.md";
+        let mut input = prompt_in(AgentMode::Build);
+        input.plan_path = Some(ASSOCIATED_PLAN.into());
+
+        let wake = woken_input(&input);
+
+        assert_eq!(wake.mode, AgentMode::Build);
+        assert_eq!(wake.plan_path, Some(ASSOCIATED_PLAN.into()));
+        assert!(wake.message.is_empty());
     }
 
     /// With a zero wait the deadline has passed by the first wake. A wake

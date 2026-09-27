@@ -1213,7 +1213,7 @@ fn notify(
 /// @return (boolean|nil, string|nil) true, or nil and an error.
 /// @example
 /// maki.session.set_mode("build", { session = opts.session })
-/// maki.session.prompt("Implement the plan at `" .. opts.path .. "`.", { session = opts.session })
+/// maki.session.prompt("Implement the plan. Read it with plan_read.", { session = opts.session })
 #[lua_fn(guard = SessionSettings)]
 async fn set_mode(
     lua: Lua,
@@ -1271,6 +1271,28 @@ fn request_compact(_lua: &Lua, opts: Option<Table>) -> LuaResult<Pair<bool>> {
     }
 }
 
+/// Allocates a fresh plan path for a live session and switches to plan mode
+/// without clearing its history or context.
+///
+/// @param opts table? Options:
+///   session (string) id of a live session, defaults to the focused one.
+/// @return (string|nil, string|nil) The absolute path of the new plan file,
+///   or nil and an error.
+/// @example
+/// local path, err = maki.session.new_plan()
+#[lua_fn(guard = SessionSettings)]
+async fn new_plan(
+    lua: Lua,
+    #[ctx] tx: Option<UnboundedSender<UiAction>>,
+    opts: Option<Table>,
+) -> LuaResult<Pair<Value>> {
+    let id = match opts {
+        Some(opts) => opts.opt("session")?,
+        None => None,
+    };
+    roundtrip(lua, tx, SessionRequest::NewPlan { id }).await
+}
+
 /// Renames a session, live or stored.
 ///
 /// @param opts table Required fields: id (string) session to rename;
@@ -1310,7 +1332,7 @@ lua_table! {
         list(tx), live(tx), current(tx), read(tx), export(perms, tx), messages(perms, tx),
         windows(perms, tx), subagents(perms, tx), focus(tx), delete(perms, tx),
         new(perms, tx, grants), prompt(perms, tx), notify(perms, grants), set_mode(perms, tx),
-        request_compact(perms), set_title(perms, tx), data_dir(plugin, tx),
+        request_compact(perms), new_plan(perms, tx), set_title(perms, tx), data_dir(plugin, tx),
     ]
 }
 
@@ -1608,6 +1630,35 @@ mod tests {
         assert_eq!(value, Value::Nil);
         assert_eq!(error.as_deref(), Some(ALREADY_PENDING_ERR));
         assert!(mailbox.take_compact().is_some());
+    }
+
+    #[test_case(r#"return session.new_plan({ session = 'abc' })"#, Some("abc") ; "explicit_session_id")]
+    #[test_case("return session.new_plan()", None ; "defaults_to_focused")]
+    #[test_case(r#"return session.new_plan(maki.json.decode('{"session": null}'))"#, None ; "decoded_null_defaults_to_focused")]
+    #[tokio::test]
+    async fn new_plan_forwards_the_session_and_returns_its_path(
+        code: &str,
+        expected_id: Option<&str>,
+    ) {
+        const PLAN_PATH: &str = "/tmp/maki/plans/fresh.md";
+        let (tx, mut rx) = unbounded_channel::<UiAction>();
+        let lua = plugin_lua(Some(tx));
+        let expected_id = expected_id.map(str::to_owned);
+        let checker = std::thread::spawn(move || {
+            let Some(UiAction::Session {
+                req: SessionRequest::NewPlan { id },
+                reply_tx,
+            }) = rx.blocking_recv()
+            else {
+                panic!("expected new_plan request");
+            };
+            assert_eq!(id, expected_id);
+            reply_tx.send(Ok(json!(PLAN_PATH))).unwrap();
+        });
+        let (val, err): (String, Option<String>) = lua.load(code).eval_async().await.unwrap();
+        checker.join().unwrap();
+        assert_eq!(err, None);
+        assert_eq!(val, PLAN_PATH);
     }
 
     #[test]

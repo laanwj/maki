@@ -1,5 +1,5 @@
 use std::mem;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::slice::from_ref;
 use std::sync::Arc;
 use std::time::Instant;
@@ -168,6 +168,7 @@ pub struct Agent<'h> {
     /// within a run, and not before every request.
     prompt_facts: Option<PromptFacts>,
     mode: AgentMode,
+    plan_path: Option<PathBuf>,
     user_response_rx: Option<Arc<Mutex<UnboundedReceiver<String>>>>,
     interrupt_source: Option<Arc<dyn InterruptSource>>,
     cancel: CancelToken,
@@ -230,6 +231,7 @@ impl<'h> Agent<'h> {
             context: run.context,
             prompt_facts: None,
             mode: AgentMode::default(),
+            plan_path: None,
             user_response_rx: None,
             interrupt_source: None,
             cancel: CancelToken::none(),
@@ -342,6 +344,7 @@ impl<'h> Agent<'h> {
         let AgentInput {
             message,
             mode,
+            plan_path,
             images,
             preamble,
             earlier,
@@ -357,6 +360,7 @@ impl<'h> Agent<'h> {
             ..Default::default()
         });
         self.mode = mode;
+        self.plan_path = plan_path;
         self.workflow = workflow;
         // Each message of a burst is judged on its own, and one kept message is
         // enough for the run to go on.
@@ -632,11 +636,13 @@ impl<'h> Agent<'h> {
             plan: self.mode.plan_path().map(Path::to_path_buf),
             prompt: self.prompt_facts.clone(),
         };
-        if let Some(update) = self
-            .history
-            .told()
-            .and_then(|told| context_update(&told, &now, &self.prompt_slots))
-        {
+        if let Some(update) = self.history.told().and_then(|told| {
+            let tools_own_file = self
+                .history
+                .live_frame()
+                .is_some_and(|live| live.tools.owns_plan_file());
+            context_update(&told, &now, &self.prompt_slots, tools_own_file)
+        }) {
             self.history.push(update);
         }
     }
@@ -1198,6 +1204,7 @@ impl<'h> Agent<'h> {
             model: Arc::clone(&self.model),
             event_tx: self.event_tx.clone(),
             mode: self.mode.clone(),
+            plan_path: self.plan_path.clone(),
             session_id: self.session_id.clone(),
             cwd_override: self.cwd_override.clone(),
             background_for: self.background_for.clone(),
@@ -1430,6 +1437,7 @@ impl<'h> Agent<'h> {
                     };
                     if message.is_some() {
                         self.mode = input.mode;
+                        self.plan_path = input.plan_path;
                         // The user spoke, so `agent.stop` gets its full
                         // allowance back.
                         self.stop_continuations = 0;
@@ -1868,6 +1876,7 @@ mod tests {
         AgentInput {
             message: "hello".into(),
             mode: AgentMode::Build,
+            plan_path: None,
             images: Vec::new(),
             preamble: Vec::new(),
             earlier: Vec::new(),
@@ -3059,6 +3068,7 @@ mod tests {
     const NEXT_DATE: &str = "2026-10-03";
     const MEMORY_HINT: &str = "memory/after_instructions";
     const PLAN_FILE: &str = "/plans/p.md";
+    const NEXT_PLAN_FILE: &str = "/plans/next.md";
     const SWITCHED_MODEL: &str = "claude-opus-4-1-20250805";
     const PLAN_TOLD_ONCE_MSG: &str =
         "plan mode is in no rendered prompt, so after a compaction it must be told exactly once";
@@ -3216,6 +3226,107 @@ mod tests {
         assert!(updates[0].contains(PLAN_FILE));
         assert!(updates[1].contains(PLAN_ENDED));
         assert!(updates[2].contains(PLAN_FILE));
+    }
+
+    fn plan_tools_context() -> RunContext {
+        RunContext::fixed(
+            String::new(),
+            RequestTools::assembled(
+                serde_json::json!([
+                    { "name": "plan_read" },
+                    { "name": "plan_write" },
+                    { "name": "plan_edit" }
+                ]),
+                &AgentConfig::default(),
+                &default_model(),
+            ),
+        )
+    }
+
+    #[tokio::test]
+    async fn associated_plan_survives_build_and_new_plan_without_path_leaks() {
+        let mock = MockProvider::new((0..3).map(|_| text_response(StopReason::EndTurn)).collect());
+        let requests = Arc::clone(&mock.requests);
+        let provider: Arc<dyn Provider> = Arc::new(mock);
+        let mut history = History::new(Vec::new());
+        let (mut agent, _events) = make_agent_with(provider, default_model(), &mut history);
+        agent.context = sync_builder(|_, _| plan_tools_context());
+        let inputs = [
+            (AgentMode::Plan(PLAN_FILE.into()), PLAN_FILE),
+            (AgentMode::Build, PLAN_FILE),
+            (AgentMode::Plan(NEXT_PLAN_FILE.into()), NEXT_PLAN_FILE),
+        ];
+        for (mode, path) in inputs {
+            agent
+                .run(AgentInput {
+                    mode,
+                    plan_path: Some(path.into()),
+                    ..default_input()
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                agent.tool_context(RequestTools::default()).plan_path(),
+                Some(Path::new(path))
+            );
+        }
+
+        let requests = requests.lock().unwrap();
+        for pair in requests.windows(2) {
+            assert_append_only(&pair[0], &pair[1]);
+        }
+        for request in requests.iter() {
+            let content = request
+                .messages
+                .iter()
+                .map(|message| message["content"].to_string())
+                .collect::<String>();
+            assert!(!content.contains(PLAN_FILE));
+            assert!(!content.contains(NEXT_PLAN_FILE));
+        }
+        let updates = updates(&history);
+        assert_eq!(updates.len(), 3);
+        assert!(updates[0].contains("plan_write"));
+        assert!(updates[1].contains(PLAN_ENDED));
+        assert!(updates[2].contains("plan_write"));
+    }
+
+    #[tokio::test]
+    async fn an_interrupt_changes_the_plan_target_and_adds_one_update() {
+        let mock = MockProvider::new(vec![text_response(StopReason::EndTurn)]);
+        let provider: Arc<dyn Provider> = Arc::new(mock);
+        let mut history = History::new(Vec::new());
+        let (mut agent, _events) = make_agent_with(provider, default_model(), &mut history);
+        agent.context = sync_builder(|_, _| plan_tools_context());
+        agent
+            .run(AgentInput {
+                mode: AgentMode::Plan(PLAN_FILE.into()),
+                plan_path: Some(PLAN_FILE.into()),
+                ..default_input()
+            })
+            .await
+            .unwrap();
+        agent.interrupt_source = Some(MockInterruptSource::new(vec![ExtractedCommand::Interrupt(
+            vec![AgentInput {
+                mode: AgentMode::Plan(NEXT_PLAN_FILE.into()),
+                plan_path: Some(NEXT_PLAN_FILE.into()),
+                ..default_input()
+            }],
+        )]));
+
+        assert!(agent.handle_queued_command().await.unwrap());
+
+        assert_eq!(
+            agent.tool_context(RequestTools::default()).plan_path(),
+            Some(Path::new(NEXT_PLAN_FILE))
+        );
+        assert_eq!(updates(&history).len(), 2);
+        let update = history.as_slice().iter().rev().find_map(|message| {
+            let update = message.facts_update()?;
+            matches!(update.plan, Some(PlanChange::Entered(ref path)) if path == Path::new(NEXT_PLAN_FILE))
+                .then_some(update)
+        });
+        assert!(update.is_some());
     }
 
     /// Neither fits in an update. Other tools need another array, and a prompt

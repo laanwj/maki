@@ -414,6 +414,9 @@ pub struct SessionMeta {
     /// and the name stays so their session files still load.
     #[serde(default)]
     pub plan_written: bool,
+    /// An explicitly replaced plan survives even before it has a transcript.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plan_persistent: bool,
     #[serde(default)]
     pub session_rules: Vec<StoredRule>,
     #[serde(default)]

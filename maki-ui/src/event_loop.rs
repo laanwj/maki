@@ -2040,6 +2040,17 @@ impl<'t> EventLoop<'t> {
                 });
                 let _ = reply_tx.send(reply);
             }
+            SessionRequest::NewPlan { id } => {
+                let reply = (|| {
+                    let idx = self.resolve_session_index(id.as_deref())?;
+                    let path = self.sessions[idx]
+                        .app
+                        .new_plan()
+                        .map_err(|e| format!("failed to allocate plan path: {e}"))?;
+                    Ok(json!(path.to_string_lossy().into_owned()))
+                })();
+                let _ = reply_tx.send(reply);
+            }
             SessionRequest::SetTitle { id, title } => {
                 let title = normalize_title(&title);
                 let id = match parse_session_id(&id) {
@@ -2296,6 +2307,7 @@ impl<'t> EventLoop<'t> {
             } else {
                 MODE_BUILD
             },
+            plan_path: app.state.plan.path().map(|path| path.display().to_string()),
             thinking: Some(app.state.thinking.to_string()),
             fast: Some(app.state.fast),
             status: SessionStatus::of(app).as_str(),

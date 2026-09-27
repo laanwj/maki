@@ -109,6 +109,7 @@ struct SessionState {
     /// pump, so no list goes out after a close is answered.
     commands_watch: Option<AbortOnDropHandle<()>>,
     current_mode: AgentMode,
+    current_plan_path: Option<PathBuf>,
     current_model: String,
     pending: PendingState,
     /// Shared with the run, so reloading the same session reads under this
@@ -681,6 +682,21 @@ async fn start_session(
 ) -> SessionId {
     let pending = PendingState::default();
     let commands = discover_custom_commands(settings.commands, cwd.clone()).await;
+    let current_plan_path = resumed
+        .session
+        .as_ref()
+        .and_then(|session| session.meta.plan_path.as_deref())
+        .map(PathBuf::from);
+    let current_mode = match resumed
+        .session
+        .as_ref()
+        .and_then(|session| session.meta.mode)
+    {
+        Some(maki_storage::sessions::StoredMode::Plan) => current_plan_path
+            .clone()
+            .map_or(AgentMode::Build, AgentMode::Plan),
+        _ => AgentMode::Build,
+    };
     // Without form elicitation the question tool would spin forever waiting
     // for a TUI that does not exist, so it is dropped and the model asks in
     // plain text instead.
@@ -750,7 +766,8 @@ async fn start_session(
         mcp,
         commands,
         commands_watch: None,
-        current_mode: AgentMode::Build,
+        current_mode,
+        current_plan_path,
         current_model: srv.stack.model.spec(),
         pending,
         claim,
@@ -1083,6 +1100,7 @@ fn handle_prompt(
             srv.stack.defaults,
             InputSource::Acp,
         );
+        input.plan_path.clone_from(&session.current_plan_path);
         input.prompt = prompt.map(Box::new);
         SessionInput::Prompt(input)
     };
@@ -1108,10 +1126,16 @@ fn handle_set_mode(srv: &mut Server, raw: &Value) -> Result<AgentResponse, AcpEr
     let req: SetSessionModeRequest = parse_params(raw)?;
     let session = open_session(&mut srv.sessions, &req.session_id)?;
     let mode_str = req.mode_id.0.to_string();
-    let new_mode = methods::mode_id_to_agent_mode(&mode_str)
-        .ok_or_else(|| AcpError::new(-32602, format!("unknown mode: {mode_str}")))?;
+    let new_mode = match session.current_plan_path.clone() {
+        Some(path) if mode_str == methods::MODE_PLAN => AgentMode::Plan(path),
+        _ => methods::mode_id_to_agent_mode(&mode_str)
+            .ok_or_else(|| AcpError::new(-32602, format!("unknown mode: {mode_str}")))?,
+    };
 
     session.handle.switch_mode(new_mode.clone());
+    if let Some(path) = new_mode.plan_path() {
+        session.current_plan_path = Some(path.to_path_buf());
+    }
     session.current_mode = new_mode;
 
     session_update(
@@ -1812,6 +1836,7 @@ mod tests {
                 mcp_prompts: McpSnapshotReader::empty(),
                 commands_watch: None,
                 current_mode: AgentMode::Build,
+                current_plan_path: None,
                 current_model: String::new(),
                 pending: Arc::default(),
                 claim,
@@ -1963,6 +1988,60 @@ mod tests {
         serde_json::json!({
             "params": { "sessionId": id.to_string(), "cwd": "/project", "mcpServers": [] }
         })
+    }
+
+    #[test_case(None ; "fresh_session_has_no_plan_association")]
+    #[test_case(Some("/plans/restored.md") ; "restored_association_survives_build")]
+    #[tokio::test]
+    async fn acp_prompt_carries_only_the_sessions_plan_association(path: Option<&str>) {
+        let (mut srv, _answer_rx, _out_rx) = test_server();
+        let (input_tx, mut input_rx) = unbounded_channel();
+        let sid = only_sid(&srv);
+        let session = srv.sessions.get_mut(&sid).expect(SESSION_INSTALLED);
+        session.handle.input_tx = input_tx;
+        session.current_plan_path = path.map(PathBuf::from);
+        let request = serde_json::json!({
+            "params": {
+                "sessionId": sid.to_string(),
+                "prompt": [{ "type": "text", "text": "continue" }],
+            }
+        });
+
+        handle_prompt(&mut srv, &request, &RequestId::Number(1)).unwrap();
+
+        let SessionInput::Prompt(input) = input_rx.try_recv().unwrap() else {
+            panic!("expected a prompt input");
+        };
+        assert_eq!(input.mode, AgentMode::Build);
+        assert_eq!(input.plan_path.as_deref(), path.map(Path::new));
+        assert_eq!(input.message, "continue");
+    }
+
+    #[tokio::test]
+    async fn acp_plan_build_flip_reuses_the_existing_plan_path() {
+        const PLAN: &str = "/plans/restored.md";
+        let (mut srv, _answer_rx, _out_rx) = test_server();
+        let sid = only_sid(&srv);
+        srv.sessions
+            .get_mut(&sid)
+            .expect(SESSION_INSTALLED)
+            .current_plan_path = Some(PLAN.into());
+
+        for mode in ["build", "plan"] {
+            let raw = serde_json::json!({
+                "params": {
+                    "sessionId": sid.to_string(),
+                    "modeId": mode,
+                }
+            });
+            handle_set_mode(&mut srv, &raw).unwrap();
+            let session = only_session(&srv);
+            assert_eq!(session.current_plan_path.as_deref(), Some(Path::new(PLAN)));
+            assert_eq!(
+                session.current_mode.plan_path(),
+                (mode == "plan").then(|| Path::new(PLAN))
+            );
+        }
     }
 
     /// A load that cannot happen must not take the running session down with

@@ -1,6 +1,9 @@
 use std::fs;
+use std::mem;
 use std::time::Instant;
 
+use maki_agent::ToolFilter;
+use maki_agent::tools::{ToolRegistry, plan_tools_own_file};
 use maki_lua::{PlanActionOutcome, PlanMenu, PlanRowAction};
 use tokio::sync::oneshot::Receiver;
 use tokio::sync::oneshot::error::TryRecvError;
@@ -8,8 +11,8 @@ use tracing::warn;
 
 use super::{
     App, FLASH_NO_PLAN, FLASH_PLAN_ACTION_FAILED, FLASH_PLAN_ACTION_LOST, FLASH_PLAN_FORM_SLOW,
-    IMPLEMENT_MSG_PREFIX, IMPLEMENT_PARALLEL_HINT, Mode, PLAN_ACTION_ANSWER_WAIT,
-    PLAN_FORM_ANSWER_WAIT, PlanState, QueuedMessage,
+    IMPLEMENT_MSG_PREFIX, IMPLEMENT_PARALLEL_HINT, IMPLEMENT_READ_HINT, Mode,
+    PLAN_ACTION_ANSWER_WAIT, PLAN_FORM_ANSWER_WAIT, PlanState, QueuedMessage,
 };
 use crate::components::plan_form::{PlanFormAction, builtin_menu, builtin_rows};
 use crate::components::{Action, DisplayMessage};
@@ -286,6 +289,17 @@ impl App {
         })
     }
 
+    fn plan_tools_available(&self) -> bool {
+        let config = self
+            .mailbox
+            .as_ref()
+            .and_then(|mailbox| mailbox.seed())
+            .map(|seed| seed.config.clone())
+            .unwrap_or_default();
+        let filter = ToolFilter::from_config(&config, &self.state.model, &[]);
+        plan_tools_own_file(ToolRegistry::global(), &filter)
+    }
+
     /// The user may have edited the plan since it was shown, so we read it
     /// again and print it once more only if it changed. A cleared session has
     /// lost the old copy, so it always gets one.
@@ -308,7 +322,12 @@ impl App {
         let shown = !clear_context && revision.as_deref() == Some(content.as_str());
         let parallel = self.plan_form.parallel();
         self.plan_form.reset();
-        self.state.plan = PlanState::None;
+        let PlanState::Ready {
+            path: plan_path, ..
+        } = mem::take(&mut self.state.plan)
+        else {
+            unreachable!("plan state checked above");
+        };
         self.state.mode = Mode::Build;
 
         let mut actions = if clear_context {
@@ -317,10 +336,19 @@ impl App {
             vec![]
         };
 
-        let text = if parallel {
-            format!("{IMPLEMENT_MSG_PREFIX} at `{path}`. {IMPLEMENT_PARALLEL_HINT}")
+        self.state.plan = PlanState::Ready {
+            path: plan_path,
+            revision: Some(content.clone()),
+        };
+        let instruction = if self.plan_tools_available() {
+            format!("{IMPLEMENT_MSG_PREFIX}. {IMPLEMENT_READ_HINT}.")
         } else {
             format!("{IMPLEMENT_MSG_PREFIX} at `{path}`.")
+        };
+        let text = if parallel {
+            format!("{instruction} {IMPLEMENT_PARALLEL_HINT}")
+        } else {
+            instruction
         };
         if !shown {
             self.main_chat().push(DisplayMessage::plan(content, path));

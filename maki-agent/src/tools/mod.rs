@@ -190,6 +190,7 @@ impl ToolFilter {
 #[derive(Clone)]
 pub struct RequestTools {
     definitions: Value,
+    plan_tools_own_file: bool,
     filter: Arc<ToolFilter>,
     executor_filter: Arc<ToolFilter>,
     executor_audience: ToolAudience,
@@ -199,6 +200,7 @@ impl Default for RequestTools {
     fn default() -> Self {
         Self {
             definitions: Value::Array(Vec::new()),
+            plan_tools_own_file: false,
             filter: Arc::default(),
             executor_filter: Arc::default(),
             executor_audience: ToolAudience::MAIN,
@@ -249,6 +251,7 @@ impl RequestTools {
             .await;
         Self {
             definitions,
+            plan_tools_own_file: plan_tools_own_file(registry, &filter),
             filter: Arc::new(filter.clone()),
             executor_filter: Arc::new(filter),
             executor_audience: ToolAudience::MAIN,
@@ -282,12 +285,18 @@ impl RequestTools {
                 .collect();
             (defs.is_empty() || !names.is_empty()).then_some(names)
         });
+        let plan_tools_own_file = published.as_ref().is_some_and(|names| {
+            PLAN_TOOL_NAMES
+                .iter()
+                .all(|tool| names.iter().any(|name| name == tool))
+        });
         let filter = published.map_or_else(
             || ToolFilter::from_config(config, model, &[]),
             ToolFilter::Only,
         );
         Self {
             definitions,
+            plan_tools_own_file,
             filter: Arc::new(filter),
             executor_filter: Arc::new(ToolFilter::from_config(config, model, &[])),
             executor_audience,
@@ -308,6 +317,10 @@ impl RequestTools {
 
     pub fn executor_audience(&self) -> ToolAudience {
         self.executor_audience
+    }
+
+    pub fn owns_plan_file(&self) -> bool {
+        self.plan_tools_own_file
     }
 }
 
@@ -339,10 +352,18 @@ pub const TASK_TOOL_NAME: &str = "task";
 pub const TODOWRITE_TOOL_NAME: &str = "todo_write";
 pub const VIEW_IMAGE_TOOL_NAME: &str = "view_image";
 pub const WRITE_TOOL_NAME: &str = "write";
-
-pub(crate) const PLAN_WRITE_RESTRICTED: &str = "write restricted to plan file in plan mode";
+pub const PLAN_READ_TOOL_NAME: &str = "plan_read";
+pub const PLAN_WRITE_TOOL_NAME: &str = "plan_write";
+pub const PLAN_EDIT_TOOL_NAME: &str = "plan_edit";
+pub const PLAN_TOOL_NAMES: &[&str] = &[
+    PLAN_READ_TOOL_NAME,
+    PLAN_WRITE_TOOL_NAME,
+    PLAN_EDIT_TOOL_NAME,
+];
 pub const PLAN_WRITE_TOOLS_ONLY: &str =
     "plan mode is read-only; use plan_write or plan_edit for the plan";
+
+pub(crate) const PLAN_WRITE_RESTRICTED: &str = "write restricted to plan file in plan mode";
 /// Whole seconds as `1h1m1s`. Hours are the largest unit, so a day reads `24h`.
 pub fn compact_duration(secs: u64) -> String {
     COMPACT_DURATION.unsigned_duration_to_string(&Duration::from_secs(secs))
@@ -422,6 +443,8 @@ pub struct ToolContext {
     pub model: Arc<Model>,
     pub event_tx: EventSender,
     pub mode: AgentMode,
+    /// The plan associated with this session in either mode.
+    pub plan_path: Option<PathBuf>,
     /// The session this run belongs to. A subagent inherits its parent's,
     /// so a tool can always tell which conversation it is serving. `None`
     /// when there is no session at all, like the `maki index` one-shot.
@@ -514,6 +537,12 @@ pub enum BackgroundFor {
     Chat(MakiId),
     /// Foreground until the call moves, then the chat it moved to.
     Call(Arc<CallScope>),
+}
+
+impl ToolContext {
+    pub fn plan_path(&self) -> Option<&Path> {
+        self.plan_path.as_deref().or_else(|| self.mode.plan_path())
+    }
 }
 
 impl BackgroundFor {
@@ -673,6 +702,12 @@ fn registers_a_tool(name: &str) -> bool {
         && !maki_config::NON_TOOL_BUILTINS.contains(&name)
 }
 
+pub fn plan_tools_own_file(registry: &ToolRegistry, filter: &ToolFilter) -> bool {
+    PLAN_TOOL_NAMES
+        .iter()
+        .all(|name| filter.matches(name) && registry.has(name))
+}
+
 pub fn is_builtin_tool(name: &str) -> bool {
     registers_a_tool(name) || maki_config::EDIT_SUB_TOOLS.contains(&name)
 }
@@ -728,6 +763,7 @@ pub fn interpreter_ctx(
         model: Arc::clone(&MODEL),
         event_tx: event_tx.clone(),
         mode: mode.clone(),
+        plan_path: None,
         session_id: None,
         cwd_override: None,
         background_for: BackgroundFor::None,

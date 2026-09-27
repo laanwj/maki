@@ -10,7 +10,7 @@ use maki_agent::{AgentInput, AgentMode, InputSource};
 use maki_lua::agent_autocmd::HostEvent;
 use maki_providers::RequestOptions;
 use maki_storage::StateDir;
-use maki_storage::plans;
+use maki_storage::{StorageError, plans};
 use ratatui::style::{Color, Modifier, Style};
 use tracing::debug;
 
@@ -134,6 +134,17 @@ impl App {
         }
     }
 
+    pub(crate) fn new_plan(&mut self) -> Result<PathBuf, StorageError> {
+        let path = plans::new_plan_path(&self.storage)?;
+        self.state.plan = PlanState::Drafting(path.clone());
+        self.plan_persistent = true;
+        self.set_mode(Mode::Plan);
+        self.plan_form.reset();
+        self.plan_answers.abandon();
+        self.checkpoint_now();
+        Ok(path)
+    }
+
     pub(super) fn toggle_mode(&mut self) -> Vec<super::Action> {
         match self.state.mode {
             Mode::Build => self.enter_plan(),
@@ -170,6 +181,7 @@ impl App {
         AgentInput {
             message: msg.text.clone(),
             mode: self.agent_mode(),
+            plan_path: self.state.plan.path().map(Path::to_path_buf),
             images: msg.images.clone(),
             preamble: Vec::new(),
             earlier: Vec::new(),

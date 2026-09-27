@@ -17,9 +17,11 @@ const EXECUTOR_MARK: &str = "executor_autoload";
 fn plugins() -> PluginsConfig {
     PluginsConfig {
         enabled: true,
-        names: ["bash", "read", "skill", "task", "webfetch"]
-            .map(str::to_owned)
-            .into(),
+        names: [
+            "bash", "newplan", "plan", "read", "skill", "task", "webfetch",
+        ]
+        .map(str::to_owned)
+        .into(),
         packages: Vec::new(),
         opts: Default::default(),
     }
@@ -76,6 +78,15 @@ fn role_hosts_load_their_own_builtins_and_autoload_sources() {
     assert!(executor_registry.has("webfetch"));
     assert!(!executor_registry.has("skill"));
     assert!(!executor_registry.has("task"));
+    assert!(!executor_registry.has("plan_write"));
+    assert!(
+        !executor
+            .command_reader()
+            .load()
+            .commands
+            .iter()
+            .any(|command| command.name.as_ref() == "/newplan")
+    );
 
     let brain_registry = Arc::new(ToolRegistry::new());
     let mut brain = PluginHost::with_role(
@@ -95,6 +106,16 @@ fn role_hosts_load_their_own_builtins_and_autoload_sources() {
     assert!(brain_registry.tool_view("webfetch").is_some());
     assert!(brain_registry.has("skill"));
     assert!(brain_registry.has("task"));
+    assert!(brain_registry.has("plan_write"));
+    assert!(brain_registry.has("plan_read"));
+    assert!(
+        brain
+            .command_reader()
+            .load()
+            .commands
+            .iter()
+            .any(|command| command.name.as_ref() == "/newplan")
+    );
     assert!(
         brain
             .command_reader()
@@ -105,7 +126,17 @@ fn role_hosts_load_their_own_builtins_and_autoload_sources() {
     );
 
     let single_registry = Arc::new(ToolRegistry::new());
-    let single = PluginHost::new(Arc::clone(&single_registry)).unwrap();
+    let mut single = PluginHost::new(Arc::clone(&single_registry)).unwrap();
+    single.load_builtins(&plugins()).unwrap();
+    assert!(single_registry.has("plan_write"));
+    assert!(
+        single
+            .command_reader()
+            .load()
+            .commands
+            .iter()
+            .any(|command| command.name.as_ref() == "/newplan")
+    );
     single
         .load_init_files(InitFiles::Global, &mut Vec::new())
         .unwrap();

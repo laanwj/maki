@@ -404,6 +404,16 @@ impl UserData for LuaCtx {
             Ok((Some(usage), None))
         });
 
+        methods.add_method("plan_path", |_, this, ()| {
+            let Some(agent) = this.agent() else {
+                return Ok(this.cap_err_pair("plan_path"));
+            };
+            Ok((
+                agent.plan_path().map(|path| path.display().to_string()),
+                None,
+            ))
+        });
+
         methods.add_method("tool_use_id", |_, this, ()| {
             Ok(this.agent().and_then(|agent| agent.tool_use_id.clone()))
         });

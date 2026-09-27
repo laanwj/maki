@@ -484,6 +484,12 @@ fn sdk_plan_to_implement_uses_brain_and_executor_dispatches() {
     fs::create_dir_all(&config).unwrap();
     fs::create_dir_all(&workspace).unwrap();
     fs::create_dir_all(&brain).unwrap();
+    // This raw write/edit flow exercises the native plan-file fallback.
+    fs::write(
+        config.join("init.lua"),
+        "maki.setup({ plugins = { plan = { enabled = false } } })\n",
+    )
+    .unwrap();
     fs::write(workspace.join("input.txt"), "executor input\n").unwrap();
 
     let (base_url, requests) = maki_providers::test_support::serve(PLAN_SCRIPT);

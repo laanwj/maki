@@ -172,6 +172,7 @@ declare maki: {
     notify: @checked (text: string, opts: any) -> (boolean?, string?),
     set_mode: @checked (mode: string, opts: any) -> (boolean?, string?),
     request_compact: @checked (opts: any) -> (boolean?, string?),
+    new_plan: @checked (opts: any) -> (string?, string?),
     set_title: @checked (opts: any) -> (boolean?, string?),
     data_dir: @checked (opts: any) -> (string?, string?),
   },

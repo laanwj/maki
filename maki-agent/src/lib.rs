@@ -152,6 +152,9 @@ impl From<AgentInput> for EarlierInput {
 pub struct AgentInput {
     pub message: String,
     pub mode: AgentMode,
+    /// The plan associated with this session in either mode. When absent,
+    /// tool contexts fall back to the native plan mode path.
+    pub plan_path: Option<PathBuf>,
     pub images: Vec<ImageSource>,
     pub preamble: Vec<Message>,
     /// The rest of a burst of queued messages, oldest first.
@@ -178,6 +181,7 @@ impl AgentInput {
         Self {
             message,
             mode,
+            plan_path: None,
             images,
             preamble: Vec::new(),
             earlier: Vec::new(),
@@ -187,5 +191,9 @@ impl AgentInput {
             prompt: None,
             source,
         }
+    }
+
+    pub fn selected_plan_path(&self) -> Option<&Path> {
+        self.plan_path.as_deref().or_else(|| self.mode.plan_path())
     }
 }

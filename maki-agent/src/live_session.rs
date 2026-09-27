@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, Weak};
 
 use arc_swap::ArcSwap;
@@ -338,7 +339,7 @@ pub struct AgentSeed {
     /// background work never thinks harder than the user asked. We keep a bool
     /// and not the mode on purpose. Handed to a background run, the mode would
     /// bring the plan prompt along, plus a free pass to write the plan file.
-    chat_settings: Mutex<(RequestOptions, bool)>,
+    chat_settings: Mutex<(RequestOptions, bool, Option<PathBuf>)>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -678,7 +679,7 @@ impl SessionMailbox {
     pub fn publish_seed(&self, mut seed: AgentSeed) -> Arc<AgentSeed> {
         let mut published = lock(&self.live.seed);
         if let Some(previous) = published.upgrade() {
-            *lock(&seed.chat_settings) = *lock(&previous.chat_settings);
+            *lock(&seed.chat_settings) = lock(&previous.chat_settings).clone();
             seed.file_access = previous.file_access.sharing_locks();
         }
         let seed = Arc::new(seed);
@@ -744,12 +745,24 @@ impl AgentSeed {
         lock(&live.seed).upgrade()
     }
 
-    pub fn set_chat_settings(&self, opts: RequestOptions, mode: &AgentMode) {
-        *lock(&self.chat_settings) = (opts, mode.plan_path().is_some());
+    pub fn set_chat_settings(
+        &self,
+        opts: RequestOptions,
+        mode: &AgentMode,
+        plan_path: Option<&Path>,
+    ) {
+        let plan_path = plan_path
+            .or_else(|| mode.plan_path())
+            .map(Path::to_path_buf);
+        *lock(&self.chat_settings) = (opts, mode.plan_path().is_some(), plan_path);
     }
 
     pub fn chat_opts(&self) -> RequestOptions {
         lock(&self.chat_settings).0
+    }
+
+    pub fn plan_path(&self) -> Option<PathBuf> {
+        lock(&self.chat_settings).2.clone()
     }
 
     /// Why background work for `chat` may not change a file right now.
@@ -762,7 +775,7 @@ impl AgentSeed {
         let Some(seed) = Self::live(chat) else {
             return Some(MailboxError::Session(chat).to_string());
         };
-        let (_, planning) = *lock(&seed.chat_settings);
+        let (_, planning, _) = *lock(&seed.chat_settings);
         planning.then(|| BACKGROUND_PLAN_WRITE_DENIED.to_owned())
     }
 
@@ -772,17 +785,19 @@ impl AgentSeed {
     pub fn tool_context(&self, cancel: CancelToken) -> ToolContext {
         let (sink, _) = unbounded_channel();
         let slot = self.model_slot.load();
+        let (opts, _, plan_path) = lock(&self.chat_settings).clone();
         ToolContext {
             provider: Arc::clone(&slot.provider),
             model: Arc::new(slot.model.clone()),
             session_id: Some(self.session_id.clone()),
+            plan_path,
             cwd_override: self.cwd_override.clone(),
             background_for: BackgroundFor::Chat(self.session_id.id()),
             mcp: self.mcp.clone(),
             config: self.config.clone(),
             tool_output_lines: self.tool_output_lines,
             timeouts: self.timeouts,
-            opts: self.chat_opts(),
+            opts,
             model_policy: Arc::clone(&self.model_policy),
             instruction_files: self.instruction_files.load_full(),
             ..interpreter_ctx(
@@ -1402,7 +1417,7 @@ mod tests {
         let id = MakiId::generate();
         let mailbox = SessionMailbox::register(id);
         let old = mailbox.publish_seed(stub_seed(id));
-        old.set_chat_settings(CHAT_OPTS, &AgentMode::Plan(PLAN_FILE.into()));
+        old.set_chat_settings(CHAT_OPTS, &AgentMode::Plan(PLAN_FILE.into()), None);
 
         let new = mailbox.publish_seed(stub_seed(id));
         drop(old);

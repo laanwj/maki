@@ -34,6 +34,8 @@ pub struct SessionSnapshot {
     pub model: String,
     /// [`MODE_BUILD`] or [`MODE_PLAN`].
     pub mode: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_path: Option<String>,
     /// Spelled like the thinking setting. Left out by hosts that do not
     /// track it (the headless drivers).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -98,6 +100,7 @@ impl SessionSnapshot {
                 Some(StoredMode::Plan) => MODE_PLAN,
                 _ => MODE_BUILD,
             },
+            plan_path: header.plan_path,
             thinking: header.thinking.map(|thinking| thinking.to_string()),
             fast: Some(header.fast),
             status,
@@ -209,6 +212,7 @@ impl HeadlessSnapshot {
         handle: &EventHandle,
         meta: HeadlessMeta,
         mode: impl Fn() -> &'static str + Send + Sync + 'static,
+        plan_path: impl Fn() -> Option<String> + Send + Sync + 'static,
     ) {
         let totals = Arc::clone(&self.0);
         handle.install_session_snapshot(Box::new(move |id| {
@@ -226,6 +230,7 @@ impl HeadlessSnapshot {
                 title: None,
                 model: meta.model.clone(),
                 mode,
+                plan_path: plan_path(),
                 thinking: None,
                 fast: None,
                 status: if totals.working {
@@ -319,6 +324,22 @@ mod tests {
 
     fn done(input: u32) -> Envelope {
         envelope(done_event(input, WINDOW))
+    }
+
+    #[test]
+    fn stored_session_reports_its_plan_association() {
+        let mut session = StoredSession::new("test/model", "/project");
+        assert!(
+            serde_json::to_value(SessionSnapshot::stored(&session))
+                .unwrap()
+                .get("plan_path")
+                .is_none()
+        );
+        session.meta.plan_path = Some("/plans/restored.md".into());
+        assert_eq!(
+            serde_json::to_value(SessionSnapshot::stored(&session)).unwrap()["plan_path"],
+            "/plans/restored.md"
+        );
     }
 
     /// Sdk mode serves many turns on one session, so `Done` is a turn boundary

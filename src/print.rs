@@ -349,6 +349,10 @@ pub async fn run(params: PrintParams) -> Result<Interrupt> {
     };
     let executor_logs = ExecutorLogDrain::start(mcp_handle.as_ref(), log_sink);
 
+    let plan_path = resumed
+        .session
+        .as_ref()
+        .and_then(|session| session.meta.plan_path.clone());
     let (handle, mut events) = headless::spawn_interactive(InteractiveParams {
         model: model.clone(),
         config,
@@ -384,16 +388,15 @@ pub async fn run(params: PrintParams) -> Result<Interrupt> {
     } = handle;
     // One prompt, then the input ends. A session that never connected has
     // already said why on the event stream.
-    let _ = input_tx.send(
-        AgentInput::from_defaults(
-            prompt,
-            AgentMode::Build,
-            images,
-            defaults,
-            InputSource::Headless,
-        )
-        .into(),
+    let mut input = AgentInput::from_defaults(
+        prompt,
+        AgentMode::Build,
+        images,
+        defaults,
+        InputSource::Headless,
     );
+    input.plan_path = plan_path.as_deref().map(Into::into);
+    let _ = input_tx.send(input.into());
     drop(input_tx);
     let start = Instant::now();
 
@@ -431,6 +434,7 @@ pub async fn run(params: PrintParams) -> Result<Interrupt> {
         },
         // `maki -p` sends its one prompt in build mode and never switches.
         || MODE_BUILD,
+        move || plan_path.clone(),
     );
 
     while let Some(envelope) = events.next().await {

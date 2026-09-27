@@ -25,6 +25,7 @@ const GREP_SRC: &str = include_str!("../../plugins/grep/init.lua");
 const COMMAND_WORD: &str = "echo";
 const BATCH_SRC: &str = include_str!("../../plugins/batch/init.lua");
 const TODO_SRC: &str = include_str!("../../plugins/todo_write/init.lua");
+const PLAN_SRC: &str = include_str!("../../plugins/plan/init.lua");
 const READ_SRC: &str = include_str!("../../plugins/read/init.lua");
 /// Deeper than the 200 lines of context the read plugin highlights.
 const READ_PADDING_LINES: usize = 300;
@@ -259,6 +260,39 @@ fn bash_restore_shows_the_file_tool_note_below_the_output(reply: &str, shown: &s
     let (output, note) = r.body.split_once(FILE_TOOL_NOTE).expect(&r.body);
     assert!(output.contains(shown), "{}", r.body);
     assert_eq!(note.trim(), "", "{}", r.body);
+}
+
+#[test]
+fn plan_write_restore_names_the_path_saved_with_its_own_call() {
+    let registry = Arc::new(ToolRegistry::new());
+    let host = PluginHost::new(Arc::clone(&registry)).unwrap();
+    host.load_source("plan", PLAN_SRC).unwrap();
+
+    let restored = restore(
+        &host,
+        "plan_write",
+        json!({ "content": "# Plan\n\n- step one" }),
+        "wrote 18 bytes to the plan",
+        Some(json!({ "plan_path": "/tmp/plans/related-tolerant-gar.md" })),
+        Vec::new(),
+    );
+    assert!(restored.body.contains("# Plan"), "{}", restored.body);
+    assert!(
+        restored.header.contains("related-tolerant-gar.md"),
+        "{}",
+        restored.header
+    );
+
+    let legacy = restore(
+        &host,
+        "plan_write",
+        json!({ "content": "# Plan" }),
+        "wrote 6 bytes to the plan",
+        None,
+        Vec::new(),
+    );
+    assert!(legacy.body.contains("# Plan"), "{}", legacy.body);
+    assert_eq!(legacy.header, "plan_write");
 }
 
 /// The session's own directory tells the reader nothing.

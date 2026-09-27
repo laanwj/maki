@@ -6401,6 +6401,7 @@ fn run_call_with(held: &[Permission], call: &str) -> String {
 #[test_case::test_case(r#"maki.session.prompt("go")"#, &[Permission::Agent], Permission::SessionWrite ; "prompt_with_only_agent")]
 #[test_case::test_case(r#"maki.session.prompt("go")"#, &[Permission::SessionWrite], Permission::Agent ; "prompt_with_only_session_write")]
 #[test_case::test_case(r#"maki.session.set_mode("plan")"#, &[Permission::SessionWrite], Permission::SessionSettings ; "set_mode_with_only_write")]
+#[test_case::test_case("maki.session.new_plan()", &[Permission::SessionWrite], Permission::SessionSettings ; "new_plan_with_only_write")]
 #[test_case::test_case(r#"maki.session.set_title({ id = "x", title = "t" })"#, &[Permission::SessionWrite], Permission::SessionSettings ; "set_title_with_only_write")]
 #[test_case::test_case(r#"maki.model.set("x")"#, &[Permission::SessionWrite], Permission::SessionSettings ; "model_set_with_only_write")]
 #[test_case::test_case(r#"maki.session.notify("ci red", { session = "x", wake = true })"#, &[Permission::SessionWrite], Permission::Agent ; "waking_notify_with_only_write")]
@@ -8992,7 +8993,7 @@ fn background_prompt_is_capped_by_the_chat_settings_of_that_moment() {
         model: seed.model_slot.load().model.clone(),
         provider: Arc::new(OptsRecorder(opts_tx)),
     }));
-    seed.set_chat_settings(OPENED_UNDER, &AgentMode::Build);
+    seed.set_chat_settings(OPENED_UNDER, &AgentMode::Build, None);
     host.load_source(
         BACKGROUND_PLUGIN,
         &background_monitor_src(&session.to_string()),
@@ -9003,7 +9004,7 @@ fn background_prompt_is_capped_by_the_chat_settings_of_that_moment() {
         "nil"
     );
 
-    seed.set_chat_settings(LOWERED_TO, &AgentMode::Build);
+    seed.set_chat_settings(LOWERED_TO, &AgentMode::Build, None);
     exec_tool(&reg, "prompt_background", json!({})).unwrap();
 
     assert_eq!(opts_rx.try_recv(), Ok(LOWERED_TO));
@@ -9151,7 +9152,11 @@ fn background_session_never_plans_and_cannot_write_while_the_chat_does() {
         SCRIBBLE_TOOL,
         json!({ "path": plan.display().to_string() }),
     );
-    seed.set_chat_settings(RequestOptions::default(), &AgentMode::Plan(plan.clone()));
+    seed.set_chat_settings(
+        RequestOptions::default(),
+        &AgentMode::Plan(plan.clone()),
+        None,
+    );
     host.load_source(SCRIBBLE_PLUGIN, &scribbler_src(&session.to_string()))
         .unwrap();
 

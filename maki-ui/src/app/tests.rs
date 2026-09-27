@@ -1421,6 +1421,138 @@ fn reset_session_clears_drafting_plan_in_build_mode() {
     assert_eq!(app.state.plan, PlanState::None);
 }
 
+#[test]
+fn new_plan_replaces_the_target_without_resetting_the_session() {
+    let (tmp, dir, writer, mut app) = tempdir_app();
+    let (shared, receiver, _notify_rx) = shared_queue::queue();
+    app.queue.set_shared(shared);
+    app.state
+        .session_mut()
+        .push_message(Message::user("preserve this history".into()));
+    app.state
+        .session_mut()
+        .set_title("custom plan title".into());
+    let session_id = app.state.session.id;
+    let old_path = tmp.path().join("old-plan.md");
+    fs::write(&old_path, "the previous plan").unwrap();
+    app.state.mode = Mode::Build;
+    app.state.plan = restored_plan(old_path.clone());
+    app.input_box.set_input(MAIN_DRAFT);
+    app.status = Status::Streaming;
+    app.run_id = 1;
+    let _ = app.handle_submit(Submission {
+        text: QUEUED_PROMPT.into(),
+        images: vec![],
+    });
+    app.plan_form.on_plan_ready();
+
+    let new_path = app.new_plan().unwrap();
+
+    assert_ne!(new_path, old_path);
+    assert_eq!(app.state.session.id, session_id);
+    assert_eq!(app.state.session.messages().len(), 1);
+    assert_eq!(app.state.session.title, "custom plan title");
+    assert_eq!(app.input_box.buffer.value(), MAIN_DRAFT);
+    assert_eq!(app.queue.len(), 1);
+    assert_eq!(app.state.mode, Mode::Plan);
+    assert_eq!(app.state.plan, PlanState::Drafting(new_path.clone()));
+    assert!(!app.plan_form.is_visible());
+    assert_eq!(fs::read_to_string(&old_path).unwrap(), "the previous plan");
+
+    let _ = app.handle_submit(Submission {
+        text: LAST_QUEUED_PROMPT.into(),
+        images: vec![],
+    });
+    let shared_queue::QueueRun::Messages(old_run) = receiver.pop_run().unwrap() else {
+        panic!("queued prompt became a compaction")
+    };
+    assert_eq!(old_run[0].input.plan_path, Some(old_path));
+    let shared_queue::QueueRun::Messages(new_run) = receiver.pop_run().unwrap() else {
+        panic!("new queued prompt became a compaction")
+    };
+    assert_eq!(new_run[0].input.mode, AgentMode::Plan(new_path.clone()));
+    assert_eq!(new_run[0].input.plan_path, Some(new_path.clone()));
+
+    drain_writer(app, writer);
+    let saved = AppSession::load(session_id, &dir).unwrap();
+    assert_eq!(saved.messages().len(), 1);
+    assert_eq!(saved.meta.mode, Some(StoredMode::Plan));
+    assert_eq!(
+        saved.meta.plan_path,
+        Some(new_path.to_string_lossy().into_owned())
+    );
+    assert!(!saved.meta.plan_written);
+    let resumed =
+        SessionState::from_session(OpenSession::claimed(saved, &dir), &test_model(), &dir);
+    assert_eq!(resumed.plan, PlanState::Drafting(new_path));
+    assert!(resumed.warnings.is_empty());
+}
+
+#[test]
+fn new_plan_persists_a_path_without_history_or_a_plan_file() {
+    let (_tmp, dir, writer, mut app) = tempdir_app();
+    let id = app.state.session.id;
+    let path = app.new_plan().unwrap();
+    assert!(!path.exists());
+    assert!(app.state.session.messages().is_empty());
+
+    drain_writer(app, writer);
+
+    let saved = AppSession::load(id, &dir).unwrap();
+    assert_eq!(
+        saved.meta.plan_path,
+        Some(path.to_string_lossy().into_owned())
+    );
+    assert!(!saved.meta.plan_written);
+}
+
+#[test]
+fn new_plan_allocation_failure_leaves_existing_state_untouched() {
+    let (tmp, _dir, _writer, mut app) = tempdir_app();
+    app.state.session_mut().set_title("keep the title".into());
+    app.state.mode = Mode::Plan;
+    app.state.plan = restored_plan(PathBuf::from(PLAN_DRAFT_PATH));
+    app.plan_form.on_plan_ready();
+    let (_tx, rx) = oneshot::channel();
+    let pick = app.plan_answers.abandon();
+    app.plan_answers.action = Some(plan_pick_action(pick, rx));
+    let previous_plan = app.state.plan.clone();
+    let plans_path = tmp.path().join("plans");
+    if plans_path.is_dir() {
+        fs::remove_dir_all(&plans_path).unwrap();
+    }
+    fs::write(plans_path, "not a directory").unwrap();
+
+    assert!(app.new_plan().is_err());
+
+    assert_eq!(app.state.plan, previous_plan);
+    assert_eq!(app.state.mode, Mode::Plan);
+    assert_eq!(app.state.session.title, "keep the title");
+    assert!(app.plan_form.is_visible());
+    assert!(app.plan_answers.action.is_some());
+}
+
+#[test]
+fn new_plan_retires_pending_plan_answers() {
+    let mut app = test_app();
+    app.state.mode = Mode::Plan;
+    app.state.plan = restored_plan(PathBuf::from(PLAN_DRAFT_PATH));
+    let (tx, rx) = oneshot::channel();
+    let pick = app.plan_answers.abandon();
+    app.plan_answers.action = Some(plan_pick_action(pick, rx));
+    let _form_tx = awaiting_plan_form(&mut app);
+
+    let new_path = app.new_plan().unwrap();
+    assert!(app.plan_answers.action.is_none());
+    assert!(app.plan_answers.form.is_none());
+
+    let late = tx.send(PlanActionOutcome::Proceed);
+    assert_eq!(late, Err(PlanActionOutcome::Proceed));
+    let _ = app.tick();
+    assert!(app.pending_actions.is_empty());
+    assert_eq!(app.state.plan, PlanState::Drafting(new_path));
+}
+
 /// The model often writes the plan and keeps polishing it, so the end of one
 /// turn shows nothing while more work may be queued. Once the agent is done
 /// the plan is shown. A turn that leaves it alone shows nothing, so answering
@@ -6710,6 +6842,7 @@ fn plan_form_menu_options(
 ) {
     let (_dir, mut app) = plan_app();
     assert!(app.plan_form.is_visible());
+    let expected_path = app.state.plan.path().unwrap().to_owned();
     let expected_msg = implement_msg(&app, PlanForm::new().parallel());
 
     for _ in 0..downs {
@@ -6718,7 +6851,13 @@ fn plan_form_menu_options(
     let actions = app.update(Msg::Key(key(KeyCode::Enter)));
     assert!(!app.plan_form.is_visible());
     assert_eq!(app.state.mode, expected_mode);
-    assert_eq!(app.state.plan, PlanState::None);
+    assert_eq!(
+        app.state.plan,
+        PlanState::Ready {
+            path: expected_path.clone(),
+            revision: Some(PLAN_V1.to_owned()),
+        }
+    );
     assert_eq!(
         actions
             .iter()
@@ -6726,9 +6865,10 @@ fn plan_form_menu_options(
         has_new_session
     );
     assert_eq!(
-        actions
-            .iter()
-            .any(|a| matches!(a, Action::SendMessage(i) if i.message == expected_msg)),
+        actions.iter().any(
+            |a| matches!(a, Action::SendMessage(i) if i.message == expected_msg
+                && i.plan_path.as_deref() == Some(expected_path.as_path()))
+        ),
         has_send_message
     );
 }

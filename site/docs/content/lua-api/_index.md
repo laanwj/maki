@@ -521,7 +521,7 @@ session's. `(nil, err)` outside a handler ctx, as in `start` and restore.
   - `describe` (`function`) Optional. Returns a custom description string for the current context.
   - `examples` (`table`) Optional. Array of example input objects for documentation.
   - `permission_scopes` (`string|function`) Field name in schema (string) or `function(input)` returning a list of path scopes that need write permission. Declaring it is what puts the tool in front of the permission prompt, and it requires `permission`.
-  - `permission` (`string|table`) The capability the tool reaches: "fs_read", "fs_write", "net", "run", or "env". Your plugin must hold it, and so must any plugin that pre-approves the tool, hooks it, or hands it to a session. Without `permission_scopes` the tool never prompts, the right declaration for read-only tools. Pass `{}` when the handler calls no guarded `maki` function and no other tool. Such a tool needs no grant and is free to hand to a session. It cannot have `permission_scopes` or `mutable_path`, and older maki versions refuse it, so set `min_maki_version`. Leaving `permission` out costs those plugins every permission except `agent` and `input`.
+  - `permission` (`string|table`) The capability the tool reaches, such as "fs_read", "fs_write", "session_read", or "session_write". Your plugin must hold it, and so must any plugin that pre-approves the tool, hooks it, or hands it to a session. Without `permission_scopes`, routine calls do not prompt, the right declaration for fixed-target tools whose input cannot name a path. Pass `{}` when the tool reaches nothing past the conversation it runs in: its handler calls no guarded `maki` function and no other tool. `{}` is the tool form of `capability = {}` on slots and actions, needs no grant, makes the tool free to hand to a session, and cannot go with `permission_scopes` or `mutable_path`. Older maki versions refuse `{}`, so set `min_maki_version`. Leaving `permission` out costs those plugins every permission except `agent` and `input`.
   - `mutable_path` (`string`) Schema field name (type: string) for the primary path the tool writes. Required with `permission = "fs_write"`. Declaring it is what gets the tool, from the dispatcher and never from the handler: serialization of concurrent calls on that file, the stale-read rejection, the plan-mode block, and the permission boundary check.
   - `start_annotation` (`string|table`) Schema field used to annotate the start header with a count (string) or timeout (`{ field, kind="timeout" }`).
   - `needs_background` (`boolean`) Offer the tool only to a model that can move a call to the background itself: the main agent of a session where background tasks are on. Default: false. A schema property can set the same key to hide just that (optional) parameter. The choice is made when the session's tool list is built, and a call that names a hidden parameter still validates.
@@ -1431,7 +1431,7 @@ maki.api.set_slot("ui.plan_form.actions", function(prev, ev)
     handler = function(opts)
       maki.fn.system({ "git", "commit", "-am", "plan" })
       maki.session.set_mode("build", { session = opts.session })
-      maki.session.prompt("Implement " .. opts.path, { session = opts.session })
+      maki.session.prompt("Implement the plan. Read it with plan_read.", { session = opts.session })
     end,
   })
   return rows
@@ -6078,7 +6078,7 @@ Requires the `session_settings` [plugin permission](#plugin-permissions).
 
 ```lua
 maki.session.set_mode("build", { session = opts.session })
-maki.session.prompt("Implement the plan at `" .. opts.path .. "`.", { session = opts.session })
+maki.session.prompt("Implement the plan. Read it with plan_read.", { session = opts.session })
 ```
 
 ---
@@ -6117,6 +6117,33 @@ maki.session.request_compact({
   session = ctx:session_id(),
   instructions = "keep the failing test names",
 })
+```
+
+---
+
+### `maki.session.new_plan()` {#maki-session-new_plan}
+
+```lua
+maki.session.new_plan({opts?})
+```
+
+Allocates a fresh plan path for a live session and switches to plan mode
+without clearing its history or context.
+
+Requires the `session_settings` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{opts?}` (`table?`) Options:
+  - `session` (`string`) id of a live session, defaults to the focused one.
+
+**Returns:** (`string|nil`, `string|nil`) The absolute path of the new plan file,
+  or nil and an error.
+
+**Example:**
+
+```lua
+local path, err = maki.session.new_plan()
 ```
 
 ---

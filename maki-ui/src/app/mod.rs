@@ -176,6 +176,7 @@ pub(crate) const HELD_KEYS_DROPPED: &str =
 const INPUT_CHANGED_UNSENT: &str = "The input changed while you typed. Press Enter to send.";
 pub(crate) const HELD_KEYS_ABANDONED: &str = "Dropped keys typed behind a plugin.";
 const IMPLEMENT_MSG_PREFIX: &str = "Implement the plan";
+const IMPLEMENT_READ_HINT: &str = "Read it with plan_read";
 const IMPLEMENT_PARALLEL_HINT: &str = "Use batch+task to parallelize, assign each subagent a separate module and restrict its tests to that module to avoid interference.";
 
 const MISSING_TOOL_COMPLETION: &str = "Tool did not report completion before the turn ended";
@@ -573,6 +574,7 @@ pub struct App {
     pub(super) status_bar: StatusBar,
     pub status: Status,
     pub(crate) state: session_state::SessionState,
+    plan_persistent: bool,
     pub exit_request: ExitRequest,
     exit_on_done: Option<ExitOnDone>,
     /// The overall budget of the background wait, armed by the first held
@@ -735,6 +737,7 @@ impl App {
             plan_form: PlanForm::new(),
             status_bar: StatusBar::new(flash),
             status: Status::Idle,
+            plan_persistent: state.session.meta.plan_persistent,
             state,
             exit_request: ExitRequest::None,
             exit_on_done: None,

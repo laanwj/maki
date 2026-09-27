@@ -67,6 +67,7 @@ pub struct SessionHeader {
     pub model: String,
     pub title: String,
     pub mode: Option<StoredMode>,
+    pub plan_path: Option<String>,
     pub thinking: Option<StoredThinking>,
     pub fast: bool,
     pub usage: TokenUsage,
@@ -83,6 +84,7 @@ impl SessionHeader {
             model: session.model.clone(),
             title: session.title.clone(),
             mode: session.meta.mode,
+            plan_path: session.meta.plan_path.clone(),
             thinking: session.meta.thinking,
             fast: session.meta.fast,
             usage: session.token_usage,
@@ -232,6 +234,13 @@ impl SessionTrack {
             AgentMode::Build => StoredMode::Build,
             AgentMode::Plan(_) => StoredMode::Plan,
         });
+        if let Some(path) = input.selected_plan_path() {
+            let path = path.to_string_lossy().into_owned();
+            if meta.plan_path.as_deref() != Some(&path) {
+                meta.plan_written = false;
+            }
+            meta.plan_path = Some(path);
+        }
         meta.thinking = Some(input.thinking.into());
         meta.fast = input.fast;
         meta.workflow = input.workflow;
@@ -824,6 +833,36 @@ mod tests {
         assert_eq!(loaded.model, OTHER_SPEC);
         assert_eq!(loaded.title, TITLE);
         assert_eq!(loaded.meta.plan_path.as_deref(), Some(PLAN_PATH));
+    }
+
+    #[test]
+    fn a_new_plan_resets_the_written_marker_on_the_next_turn() {
+        const NEXT_PLAN: &str = "/plans/next.md";
+        let tmp = TempDir::new().unwrap();
+        push_prompt(&mut track_on(&tmp), MODEL_SPEC, PROMPT);
+        let mut stored = load(&tmp);
+        stored.meta.plan_path = Some(PLAN_PATH.to_owned());
+        stored.meta.plan_written = true;
+        let mut track = open_track(
+            Resumed::stored(SessionRef::from(session_id()), stored),
+            claim(&tmp),
+        );
+        let mut input = input(AgentMode::Build);
+        input.plan_path = Some(NEXT_PLAN.into());
+        {
+            let mut turn = track.turn(MODEL_SPEC.to_owned(), &input);
+            turn.run_params(
+                EventSender::new(unbounded_channel().0, 0),
+                sync_builder(|_, _| RunContext::fixed(String::new(), RequestTools::default())),
+            )
+            .history
+            .push(Message::user("choose the next plan".into()));
+        }
+        drop(track);
+
+        let loaded = load(&tmp);
+        assert_eq!(loaded.meta.plan_path.as_deref(), Some(NEXT_PLAN));
+        assert!(!loaded.meta.plan_written);
     }
 
     /// A turn that never touches the frame still saves the transcript, and

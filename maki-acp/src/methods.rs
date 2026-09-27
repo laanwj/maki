@@ -9,7 +9,7 @@ use agent_client_protocol_schema::v1::{
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const MODE_BUILD: &str = "build";
-const MODE_PLAN: &str = "plan";
+pub(crate) const MODE_PLAN: &str = "plan";
 
 pub const MODEL_CONFIG_ID: &str = "model";
 

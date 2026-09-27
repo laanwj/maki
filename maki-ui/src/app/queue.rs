@@ -176,6 +176,7 @@ impl App {
             AgentInput {
                 message: msg.text,
                 mode: AgentMode::Build,
+                plan_path: None,
                 images: msg.images,
                 preamble: Vec::new(),
                 earlier: Vec::new(),

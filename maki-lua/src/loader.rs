@@ -177,6 +177,14 @@ static BUNDLED_PLUGINS: &[BundledPlugin] = &[
         dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/memory"),
     },
     BundledPlugin {
+        name: "plan",
+        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/plan"),
+    },
+    BundledPlugin {
+        name: "newplan",
+        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/newplan"),
+    },
+    BundledPlugin {
         name: "task",
         dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/task"),
     },
@@ -1708,6 +1716,13 @@ mod tests {
     #[test]
     fn split_hosts_load_only_their_own_roles_builtins() {
         let all = PluginsConfig::from_plugins(HashMap::new());
+        let has_newplan = |host: &PluginHost| {
+            host.command_reader()
+                .load()
+                .commands
+                .iter()
+                .any(|command| command.name.as_ref() == "/newplan")
+        };
 
         let brain_reg = Arc::new(ToolRegistry::new());
         let mut brain = PluginHost::with_role(
@@ -1719,8 +1734,13 @@ mod tests {
         .unwrap();
         with_builtin_load(|| brain.load_builtins(&all)).unwrap();
         assert!(brain_reg.has("task"));
+        assert!(
+            brain_reg.has("plan_write"),
+            "the plan file is brain-side state"
+        );
         assert!(!brain_reg.has("read"));
         assert!(!brain_reg.has("webfetch"));
+        assert!(has_newplan(&brain), "the brain owns /newplan");
         assert!(
             brain_reg.tool_view("write").is_some(),
             "the brain loads the executor builtins' views"
@@ -1742,11 +1762,23 @@ mod tests {
             );
         }
 
+        // The plan-tools pass re-loads the edit and write owners wholesale;
+        // the views must ride along instead of being retired by the reload.
+        brain.load_brain_plan_tools(&all).unwrap();
+        assert!(brain_reg.has("plan_write"));
+        for tool in ["write", "edit", "multiedit", "edit_lines", "insert_lines"] {
+            assert!(
+                brain_reg.tool_view(tool).is_some(),
+                "the plan-tools reload must keep the {tool} view"
+            );
+        }
+
         let executor_reg = Arc::new(ToolRegistry::new());
         let mut executor = PluginHost::executor(Arc::clone(&executor_reg)).unwrap();
         with_builtin_load(|| executor.load_builtins(&all)).unwrap();
         assert!(executor_reg.has("read"));
         assert!(!executor_reg.has("plan_write"));
+        assert!(!has_newplan(&executor));
         assert!(
             executor_reg.tool_view("write").is_none(),
             "the executor executes; it never paints"
@@ -1758,6 +1790,7 @@ mod tests {
         let mut single = PluginHost::new(Arc::clone(&single_reg)).unwrap();
         with_builtin_load(|| single.load_builtins(&all)).unwrap();
         assert!(single_reg.has("write"));
+        assert!(has_newplan(&single));
         assert!(single_reg.tool_view("write").is_none());
     }
 

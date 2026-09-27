@@ -85,16 +85,11 @@ impl SessionState {
         let mut warnings = Vec::new();
 
         let mut plan = match &session.meta.plan_path {
-            Some(p) if Path::new(p).exists() => {
-                if session.meta.plan_written {
-                    PlanState::Ready {
-                        path: PathBuf::from(p),
-                        revision: None,
-                    }
-                } else {
-                    PlanState::Drafting(PathBuf::from(p))
-                }
-            }
+            Some(p) if !session.meta.plan_written => PlanState::Drafting(PathBuf::from(p)),
+            Some(p) if Path::new(p).exists() => PlanState::Ready {
+                path: PathBuf::from(p),
+                revision: None,
+            },
             Some(_) => {
                 warnings.push(PLAN_FILE_MISSING_WARNING.into());
                 PlanState::None
@@ -437,8 +432,9 @@ mod tests {
     fn plan_mode_with_missing_file_allocates_new_path_and_warns() {
         let tmp = tempfile::tempdir().unwrap();
         let storage = StateDir::from_path(tmp.path().to_path_buf());
-        let session =
+        let mut session =
             make_plan_session(Some(StoredMode::Plan), Some("/nonexistent/plan.md".into()));
+        session.meta.plan_written = true;
         let state = SessionState::from_session(
             OpenSession::claimed(session, &storage),
             &test_model(),
@@ -449,6 +445,49 @@ mod tests {
         assert_ne!(path, Path::new("/nonexistent/plan.md"));
         assert_eq!(state.warnings.len(), 1);
         assert_eq!(state.warnings[0], PLAN_FILE_MISSING_WARNING);
+    }
+
+    #[test_case(StoredMode::Plan ; "plan_mode")]
+    #[test_case(StoredMode::Build ; "implementing_build_mode")]
+    fn missing_unwritten_draft_preserves_path_without_warning(mode: StoredMode) {
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(tmp.path().to_path_buf());
+        let session = make_plan_session(Some(mode), Some("/nonexistent/plan.md".into()));
+        let state = SessionState::from_session(
+            OpenSession::claimed(session, &storage),
+            &test_model(),
+            &storage,
+        );
+        assert_eq!(
+            state.mode,
+            if mode == StoredMode::Plan {
+                Mode::Plan
+            } else {
+                Mode::Build
+            }
+        );
+        assert_eq!(
+            state.plan,
+            PlanState::Drafting(PathBuf::from("/nonexistent/plan.md"))
+        );
+        assert!(state.warnings.is_empty());
+    }
+
+    #[test]
+    fn build_mode_with_missing_written_plan_warns_without_allocating() {
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(tmp.path().to_path_buf());
+        let mut session =
+            make_plan_session(Some(StoredMode::Build), Some("/nonexistent/plan.md".into()));
+        session.meta.plan_written = true;
+        let state = SessionState::from_session(
+            OpenSession::claimed(session, &storage),
+            &test_model(),
+            &storage,
+        );
+        assert_eq!(state.mode, Mode::Build);
+        assert_eq!(state.plan, PlanState::None);
+        assert_eq!(state.warnings, [PLAN_FILE_MISSING_WARNING]);
     }
 
     #[test]

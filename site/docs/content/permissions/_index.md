@@ -44,7 +44,7 @@ allow rule matches? ── yes ──►  runs
     │ no
 YOLO active?        ── yes ──►  runs
     │ no
-plan file write?    ── yes ──►  runs
+native plan fallback? ── yes ──►  runs (when the plan plugin is off)
     │ no
     ▼
 default: prompt / allow / deny
@@ -53,7 +53,7 @@ default: prompt / allow / deny
 A plugin can answer the prompt in the user's place through the
 [`permission.prompt` slot](/docs/hooks/#permission-prompt).
 
-Deny rules are checked across all layers before anything else, so a deny cannot be bypassed by YOLO or the plan-file auto-allow. In plan mode, writes to any path other than the plan file are rejected before this flow; this applies to the file-write tools only. All other tools, including MCP tools, follow the check flow below as usual. `default` resolves per-tool first, then global; the built-in default is `"prompt"`.
+Deny rules are checked across all layers before anything else, so a deny cannot be bypassed by YOLO or an allow rule. The default plan plugin makes plan mode read-only for the ordinary file tools. Use `plan_write` and `plan_edit` for the selected plan; fixed-target calls need no prompt. With that plugin disabled, native file tools retain the upstream exception for the plan file, including its auto-allow after deny rules. Other tools follow this flow as usual. `default` resolves per-tool first, then global; the built-in default is `"prompt"`.
 
 ## Builtin Defaults
 

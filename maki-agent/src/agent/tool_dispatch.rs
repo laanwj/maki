@@ -29,7 +29,7 @@ use crate::tools::registry::{BoxFuture, InstalledHook, RegisteredTool, Tool, Too
 use crate::tools::{
     CallOrigin, FileKey, LocalTool, LocalToolFn, MovedCall, MovedLand, NestedImages,
     PermissionScopes, ToolAudience, ToolContext, ToolExecResult, ToolLive, ViewDone, ViewHook,
-    ViewInstance, ViewStart, truncate_bytes,
+    ViewInstance, ViewStart, plan_tools_own_file, truncate_bytes,
 };
 use crate::{
     AgentError, AgentEvent, AgentSeed, CallRecord, TextOutput, ToolDoneEvent, ToolOutput,
@@ -695,7 +695,9 @@ fn resolve<'a>(ctx: &'a ToolContext, name: &'a str) -> Resolved<'a> {
     let split_write = ctx.mcp.as_ref().is_some_and(|mcp| {
         mcp.is_executor_split() && maki_config::FILE_WRITE_TOOLS.contains(&name)
     });
-    let local_plan_write = split_write && ctx.mode.plan_path().is_some();
+    let local_plan_write = split_write
+        && ctx.mode.plan_path().is_some()
+        && !plan_tools_own_file(&ctx.registry, &ctx.tool_filter);
     let route = if let Some(local) = ctx.local_tools.get(name) {
         Route::Local(local)
     } else if let Some(entry) = ctx
@@ -1181,7 +1183,8 @@ fn mutation_block(ctx: &ToolContext, name: &str, key: &FileKey) -> Option<String
         return Some(reason);
     }
     let plan = ctx.mode.plan_path();
-    if plan.is_some_and(|plan| FileKey::new(plan) == *key) {
+    let tools_own_file = plan_tools_own_file(&ctx.registry, &ctx.tool_filter);
+    if plan.is_some_and(|plan| FileKey::new(plan) == *key) && !tools_own_file {
         return None;
     }
     if plan.is_some() {
@@ -1190,7 +1193,14 @@ fn mutation_block(ctx: &ToolContext, name: &str, key: &FileKey) -> Option<String
             target = %key.as_path().display(),
             "blocked write in plan mode"
         );
-        return Some(crate::tools::PLAN_WRITE_RESTRICTED.into());
+        return Some(
+            if tools_own_file {
+                crate::tools::PLAN_WRITE_TOOLS_ONLY
+            } else {
+                crate::tools::PLAN_WRITE_RESTRICTED
+            }
+            .into(),
+        );
     }
     ctx.permissions.boundary_block_reason(key.as_path())
 }
@@ -1504,7 +1514,12 @@ async fn execute_mcp_tool(
             && mcp.is_executor_core_tool(&tool)
             && maki_config::FILE_WRITE_TOOLS.contains(&&*tool)
         {
-            return Err(crate::tools::PLAN_WRITE_RESTRICTED.to_owned());
+            let message = if plan_tools_own_file(&ctx.registry, &ctx.tool_filter) {
+                crate::tools::PLAN_WRITE_TOOLS_ONLY
+            } else {
+                crate::tools::PLAN_WRITE_RESTRICTED
+            };
+            return Err(message.to_owned());
         }
         let perm_tool =
             ToolKey::parse(&tool).map_err(|e| format!("invalid MCP tool key '{tool}': {e}"))?;
@@ -3011,7 +3026,7 @@ mod tests {
         let chat = MakiId::generate();
         let mailbox = SessionMailbox::register(chat);
         let seed = mailbox.publish_seed(stub_seed(chat));
-        seed.set_chat_settings(Default::default(), &chat_mode);
+        seed.set_chat_settings(Default::default(), &chat_mode, None);
         let mut ctx = build_ctx();
         ctx.registry = registered(Arc::new(HookMock(None)));
         ctx.background_for = BackgroundFor::Chat(chat);

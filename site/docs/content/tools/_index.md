@@ -7,7 +7,7 @@ group = "Reference"
 
 # Tools
 
-Maki ships with 23 built-in tools in this reference (22 on by default, 1 opt-in via plugin options). Tools marked **opt-in** are off until you enable them under `plugins` in [Configuration](/docs/configuration/).
+Maki ships with 26 built-in tools in this reference (25 on by default, 1 opt-in via plugin options). Tools marked **opt-in** are off until you enable them under `plugins` in [Configuration](/docs/configuration/).
 
 **Permission** is the [plugin permission](/docs/lua-api/#plugin-permissions) a tool declares. A plugin must hold it to [hook](/docs/hooks/#rules) the tool or to give the tool to a `maki.agent` session. A tool marked none reaches nothing past the conversation. A tool marked undeclared may reach anything, so it costs every permission except `agent` and `input`.
 
@@ -271,6 +271,37 @@ Load a skill that provides instructions and workflows for specific tasks.
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `name` | string | yes | Name of the skill to load |
+
+### `plan_read` {#plan_read}
+
+Read the session's plan file. Works in any mode, as long as the session has a plan.
+
+**Permission:** `session_read`
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+
+### `plan_write` {#plan_write}
+
+Write the session's plan file, replacing existing content.
+
+**Permission:** `session_write`
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `content` | string | yes | The complete plan content |
+
+### `plan_edit` {#plan_edit}
+
+Replace an exact string match in the session's plan file.
+
+**Permission:** `session_write`
+
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `new_string` | string | yes |  | Replacement string |
+| `old_string` | string | yes |  | Exact string to find (must match uniquely unless replace_all is true) |
+| `replace_all` | boolean | no | false | Replace all occurrences |
 
 ## Web
 

@@ -390,6 +390,7 @@ impl World {
             input: AgentInput {
                 message: String::new(),
                 mode: AgentMode::default(),
+                plan_path: None,
                 images: Vec::new(),
                 preamble,
                 earlier: Vec::new(),

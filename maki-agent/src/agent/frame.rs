@@ -363,14 +363,16 @@ fn wrap_update(parts: &[String]) -> String {
     format!("{UPDATE_OPEN}{}{UPDATE_CLOSE}", parts.join("\n\n"))
 }
 
-fn plan_text(plan_path: &Path, prompts: &ResolvedPrompts) -> String {
-    let vars = Vars::new().set("{plan_path}", plan_path.display().to_string());
-    prompts.render(PromptId::Plan, &vars, "").trim().to_owned()
+fn plan_text(plan_path: &Path, prompts: &ResolvedPrompts, tools_own_file: bool) -> String {
+    prompts
+        .render_plan(plan_path, tools_own_file)
+        .trim()
+        .to_owned()
 }
 
 /// The update entering plan mode sends, exactly as the model reads it.
 pub fn plan_mode_update(plan_path: &Path, prompts: &ResolvedPrompts) -> String {
-    wrap_update(&[plan_text(plan_path, prompts)])
+    wrap_update(&[plan_text(plan_path, prompts, false)])
 }
 
 /// The update that brings the model from `told` to `now`, if anything
@@ -379,6 +381,7 @@ pub(crate) fn context_update(
     told: &LiveFacts,
     now: &LiveFacts,
     prompts: &ResolvedPrompts,
+    tools_own_file: bool,
 ) -> Option<Message> {
     let update = told.changes_to(now);
     if update.is_empty() {
@@ -402,7 +405,7 @@ pub(crate) fn context_update(
         });
     }
     match &update.plan {
-        Some(PlanChange::Entered(path)) => parts.push(plan_text(path, prompts)),
+        Some(PlanChange::Entered(path)) => parts.push(plan_text(path, prompts, tools_own_file)),
         Some(PlanChange::Ended) => parts.push(PLAN_ENDED.to_owned()),
         None => {}
     }
@@ -460,7 +463,7 @@ mod tests {
 
     #[test]
     fn unchanged_facts_tell_nothing() {
-        assert!(context_update(&facts(), &facts(), &ResolvedPrompts::default()).is_none());
+        assert!(context_update(&facts(), &facts(), &ResolvedPrompts::default(), false).is_none());
     }
 
     #[test_case(|f: &mut LiveFacts| prompt(f).date = NEXT_DATE.into(), NEXT_DATE ; "date")]
@@ -473,11 +476,31 @@ mod tests {
     fn changed_fact_is_told(change: fn(&mut LiveFacts), says: &str) {
         let mut now = facts();
         change(&mut now);
-        let update = context_update(&facts(), &now, &ResolvedPrompts::default()).unwrap();
+        let update = context_update(&facts(), &now, &ResolvedPrompts::default(), false).unwrap();
         let mut heard = facts();
         heard.apply(update.facts_update().unwrap());
         assert_eq!(heard, now);
         assert!(update.first_text_content().unwrap().contains(says));
+    }
+
+    #[test]
+    fn plan_tools_hide_only_the_default_path_instruction() {
+        let mut now = facts();
+        now.plan = Some(PathBuf::from("/plans/private.md"));
+        let update = context_update(&facts(), &now, &ResolvedPrompts::default(), true).unwrap();
+        let text = update.first_text_content().unwrap();
+        assert!(text.contains("plan_write"));
+        assert!(!text.contains("/plans/private.md"));
+
+        let mut custom = ResolvedPrompts::default();
+        custom.set_template(PromptId::Plan, "Write to {plan_path}".into());
+        let update = context_update(&facts(), &now, &custom, true).unwrap();
+        assert!(
+            update
+                .first_text_content()
+                .unwrap()
+                .contains("/plans/private.md")
+        );
     }
 
     fn model(spec: &str) -> Model {

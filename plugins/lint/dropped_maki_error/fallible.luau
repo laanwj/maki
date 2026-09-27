@@ -63,6 +63,7 @@ return {
   ["maki.session.live"] = true,
   ["maki.session.messages"] = true,
   ["maki.session.new"] = true,
+  ["maki.session.new_plan"] = true,
   ["maki.session.notify"] = true,
   ["maki.session.prompt"] = true,
   ["maki.session.read"] = true,

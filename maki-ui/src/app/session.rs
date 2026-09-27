@@ -83,10 +83,10 @@ fn unknown_writer(writers: StoredWriters) -> PluginReach {
 
 /// The one content check. `App::checkpoint` saves a session only when this
 /// holds, and the shutdown report asks the same question, so the report and the
-/// disk never disagree. A draft, a queue or plan mode used to count too, and
-/// every tab that had one showed up in the picker as another empty session.
+/// disk never disagree. A draft or queue alone has no session to offer yet.
+/// An explicitly replaced plan survives before its file or first prompt exists.
 pub(crate) fn session_has_content(session: &AppSession) -> bool {
-    !session.messages().is_empty()
+    !session.messages().is_empty() || session.meta.plan_persistent
 }
 
 /// Cuts the transcript right before `turn_index` and returns what is left of
@@ -226,6 +226,7 @@ impl App {
             mode: Some(state.mode.into()),
             plan_path: state.plan.path().map(|p| p.to_string_lossy().into_owned()),
             plan_written: state.plan.is_ready(),
+            plan_persistent: self.plan_persistent,
             session_rules: rules_to_stored(&self.permissions.session_rules_snapshot()),
             context_size: state.context_size,
             input_draft_writers: stored_writers(writers).filter(|_| has_draft),
@@ -546,6 +547,7 @@ impl App {
             workflow: self.state.workflow,
             plan_path: None,
             plan_written: false,
+            plan_persistent: false,
             session_rules: Vec::new(),
             context_size: 0,
             input_draft: None,
@@ -577,6 +579,7 @@ impl App {
         let session = &state.session;
         let header = SessionHeader {
             mode: Some(state.mode.into()),
+            plan_path: state.plan.path().map(|path| path.display().to_string()),
             thinking: Some(state.thinking_intent().into()),
             fast: state.fast_intent(),
             usage: state.token_usage,
@@ -595,6 +598,7 @@ impl App {
 
     pub(super) fn reset_session(&mut self) -> Vec<Action> {
         self.checkpoint_now();
+        self.plan_persistent = false;
         self.state.token_usage = TokenUsage::default();
         self.state.cost = None;
         self.state.context_size = 0;
@@ -771,6 +775,7 @@ impl App {
         let previous = self.state.session.id;
         self.checkpoint_now();
         self.apply_stored_permissions(&open.session.meta);
+        self.plan_persistent = open.session.meta.plan_persistent;
         self.state = SessionState::from_session(open, model, &self.storage);
         if previous != self.state.session.id {
             self.lua_event_handle

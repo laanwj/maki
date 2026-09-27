@@ -1939,6 +1939,7 @@ pub(crate) fn plugin_input(message: String, opts: RequestOptions) -> AgentInput 
     AgentInput {
         message,
         mode: AgentMode::Build,
+        plan_path: None,
         images: Vec::new(),
         preamble: Vec::new(),
         earlier: Vec::new(),

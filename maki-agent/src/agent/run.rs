@@ -206,6 +206,8 @@ pub struct Agent<'h> {
     model_policy: Arc<ModelPolicy>,
     model_sync: Option<Arc<ArcSwap<ModelSlot>>>,
     stop_continuations: u32,
+    /// The last internally assembled request dumped at debug level.
+    last_request_dump: Option<String>,
     /// The last tool round moved a call to the background. Its receipt tells
     /// the model to end the turn, so an empty reply after it is no stall.
     moved_last_round: bool,
@@ -257,6 +259,7 @@ impl<'h> Agent<'h> {
             model_policy: params.model_policy,
             model_sync: None,
             stop_continuations: 0,
+            last_request_dump: None,
             moved_last_round: false,
         }
     }
@@ -703,14 +706,28 @@ impl<'h> Agent<'h> {
         Ok(())
     }
 
+    /// The internal system text and tools, before a codec translates them.
+    fn should_dump_current_frame(&mut self) -> bool {
+        let fingerprint = self.history.frame().map(|f| f.fingerprint.clone());
+        if self.last_request_dump == fingerprint {
+            return false;
+        }
+        self.last_request_dump = fingerprint;
+        true
+    }
+
     async fn turn(&mut self) -> Result<TurnOutcome, AgentError> {
         if self.cancel.is_cancelled() {
             return Err(AgentError::Cancelled);
         }
         self.prepare_request().await?;
+        let dump = self.should_dump_current_frame();
         let Some((system, tools)) = self.history.request_prefix() else {
             return Err(no_frame());
         };
+        if dump {
+            debug!(system, tools = %tools, "outgoing system prompt and tool definitions");
+        }
         let response = match stream_with_retry(
             StreamRequest {
                 provider: &*self.provider,
@@ -1482,9 +1499,10 @@ pub(crate) mod testing {
 mod tests {
     use std::borrow::Cow;
     use std::collections::{BTreeMap, VecDeque};
-    use std::future::pending;
+    use std::future::{Future, pending};
     use std::iter;
     use std::path::Path;
+    use std::pin::Pin;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -1820,7 +1838,106 @@ mod tests {
         }
     }
 
-    #[test_case(false ; "section_replacement")]
+    #[derive(Clone, Default)]
+    struct LogSink(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogSink {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    async fn captured_logs(filter: &str, fut: Pin<Box<dyn Future<Output = ()> + '_>>) -> String {
+        let sink = LogSink::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_ansi(false)
+            .without_time()
+            .with_target(false)
+            .with_writer({
+                let sink = sink.clone();
+                move || sink.clone()
+            })
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        fut.await;
+        drop(guard);
+        String::from_utf8(sink.0.lock().unwrap().clone()).unwrap()
+    }
+
+    fn dump_current_prefix(agent: &mut Agent) {
+        let dump = agent.should_dump_current_frame();
+        let (system, tools) = agent.history.request_prefix().unwrap();
+        if dump {
+            debug!(system, tools = %tools, "outgoing system prompt and tool definitions");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_prefix_is_dumped_when_it_changes_not_per_turn() {
+        let mut history = History::new(Vec::new());
+        let (mut agent, _event_rx) = make_agent(MockProvider::new(Vec::new()), &mut history);
+        const CHANGED_SYSTEM: &str = "system prompt after a change";
+        let logs = captured_logs(
+            "maki_agent=debug",
+            Box::pin(async {
+                agent.prepare_request().await.unwrap();
+                dump_current_prefix(&mut agent);
+                dump_current_prefix(&mut agent);
+                agent.context = sync_builder(move |_, _| {
+                    RunContext::fixed(CHANGED_SYSTEM.into(), RequestTools::default())
+                });
+                agent.refresh_frame().await.unwrap();
+                dump_current_prefix(&mut agent);
+                agent.context = sync_builder(|_, _| {
+                    RunContext::fixed(
+                        CHANGED_SYSTEM.into(),
+                        RequestTools::assembled(
+                            serde_json::json!([{
+                                "type": "function",
+                                "name": "changed_tool",
+                                "description": "changed tool definition",
+                                "parameters": {"type": "object"}
+                            }]),
+                            &AgentConfig::default(),
+                            &default_model(),
+                        ),
+                    )
+                });
+                agent.refresh_frame().await.unwrap();
+                dump_current_prefix(&mut agent);
+            }),
+        )
+        .await;
+        assert_eq!(
+            logs.matches("outgoing system prompt and tool definitions")
+                .count(),
+            3
+        );
+        assert!(logs.contains(CHANGED_SYSTEM));
+        assert!(logs.contains("changed tool definition"));
+    }
+
+    #[tokio::test]
+    async fn the_request_dump_is_debug_only() {
+        let mut history = History::new(Vec::new());
+        let (mut agent, _event_rx) = make_agent(MockProvider::new(Vec::new()), &mut history);
+        let logs = captured_logs(
+            "off",
+            Box::pin(async {
+                agent.prepare_request().await.unwrap();
+                dump_current_prefix(&mut agent);
+            }),
+        )
+        .await;
+        assert!(logs.is_empty());
+    }
+
     #[test_case(true ; "complete_replacement")]
     #[tokio::test]
     async fn prompt_policy_reuses_then_rebuilds_the_request_frame(complete: bool) {

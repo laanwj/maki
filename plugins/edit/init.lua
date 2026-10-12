@@ -18,6 +18,10 @@ local function drift_suffix(labels)
   return "; " .. table.concat(labels, ", ") .. " " .. APPROX_NOTE
 end
 
+-- A failed multiedit left the file alone, which the raw replace error never
+-- says; the sibling-edit case is the one that surprises.
+local NOTHING_WRITTEN_HINT = "no edits were written"
+
 local DIFF_OLD = { style = "diff_old", prefix = "- ", sign = "diff_old_sign", nr = "diff_old_line_nr" }
 local DIFF_NEW = { style = "diff_new", prefix = "+ ", sign = "diff_new_sign", nr = "diff_new_line_nr" }
 
@@ -34,6 +38,7 @@ local EDIT_DESCRIPTION = [[Replace an exact string match in a file.
 - When copying text from read output, do NOT include the line number prefix (e.g. `42: `) - only the content after it.
 - Prefer this over write for targeted changes - it uses far fewer tokens.
 - Use replace_all for renaming across a file.
+- Never edit the same file in two calls of one batch: each call reads the file as the sibling call left it, not as you last read it. Use one multiedit call instead.
 ]]
 
 local MULTIEDIT_DESCRIPTION = [[Make multiple find-and-replace edits to a single file atomically.
@@ -42,9 +47,8 @@ Prefer this over edit when making multiple changes to the same file.
 - Read the file first to get exact content.
 - old_string must match the file contents exactly, including all whitespace and indentation.
 - Each edit must match exactly once unless replace_all is true. Use replace_all for renaming across a file.
-- Edits are applied in sequence - each operates on the result of the previous.
-- If any edit fails, none are written.
-- Ensure earlier edits don't affect text that later edits need to find.
+- Edits are applied in sequence - each operates on the result of the previous. Ensure earlier edits don't affect text that later edits need to find.
+- Never edit the same file in two calls of one batch: each call reads the file as the sibling call left it, so anchors composed from your last read go stale and the later call fails. Fold all of one file's changes into this call instead.
 ]]
 
 local function edit_header(input)
@@ -387,7 +391,14 @@ register_tool_if(opts.multiedit, {
         local replaced, replace_err, inexact =
           fuzzy_replace.replace(content, edit.old_string, edit.new_string, edit.replace_all or false)
         if replace_err then
-          return nil, string.format("edits[%d] (old_string %q): %s", i - 1, snippet(edit.old_string), replace_err)
+          return nil,
+            string.format(
+              "edits[%d] (old_string %q): %s; %s",
+              i - 1,
+              snippet(edit.old_string),
+              replace_err,
+              NOTHING_WRITTEN_HINT
+            )
         end
         if inexact then
           drifted[#drifted + 1] = string.format("edits[%d]", i - 1)

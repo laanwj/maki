@@ -1029,6 +1029,16 @@ impl SharedBuf {
         self.committed.borrow().lines.len()
     }
 
+    /// Rendered text over every line, used for the warm-click byte budget.
+    pub fn text_bytes(&self) -> usize {
+        self.committed
+            .borrow()
+            .lines
+            .iter()
+            .map(|line| line.spans.iter().map(|span| span.text.len()).sum::<usize>())
+            .sum()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }

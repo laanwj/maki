@@ -70,6 +70,12 @@ impl BufferStore {
         handle
     }
 
+    /// Total committed text across every buffer created by the task holding
+    /// this store. A warm entry pins all of them through its claim.
+    pub fn text_bytes(&self) -> usize {
+        self.buffers.values().map(|buf| buf.text_bytes()).sum()
+    }
+
     #[cfg(test)]
     pub fn append_line(&mut self, id: u32, line: SnapshotLine) {
         if let Some(buf) = self.buffers.get(&id) {

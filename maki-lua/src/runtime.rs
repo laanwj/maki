@@ -116,6 +116,8 @@ const GATE_SLOTS_OPEN: &str = "the inflight gate never closes";
 /// by the request, so eviction only costs latency, never correctness.
 /// The UI reuses this cap for how many finished bufs it keeps watching.
 pub const WARM_TOOL_CAP: usize = 32;
+/// Approximate rendered bytes the warm cache holds.
+pub const WARM_TOOL_BYTES: usize = 8 * 1024 * 1024;
 const GC_STEP_INTERVAL: usize = 4;
 /// Only sets how fast the one-shot interrupt is re-armed after it fires, so
 /// the kill still lands within a poll of [`KILL_GRACE`]. The thread ticks even
@@ -1457,7 +1459,31 @@ async fn expire_to_background(
 struct WarmTool {
     id: String,
     handle: TaskHandle,
+    bytes: usize,
     _claim: Arc<BufsClaim>,
+}
+
+fn warm_cost(handle: &TaskHandle, reply: &ToolCallReply) -> usize {
+    lock_cell(handle).bufs.text_bytes()
+        + reply
+            .result
+            .as_ref()
+            .map_or_else(|err| err.len(), |text| text.len())
+}
+
+fn push_warm(warm: &WarmTools, tool: WarmTool) {
+    if tool.bytes > WARM_TOOL_BYTES {
+        return;
+    }
+    let mut warm = warm.borrow_mut();
+    warm.push_back(tool);
+    while warm.len() > WARM_TOOL_CAP
+        || warm.iter().map(|tool| tool.bytes).sum::<usize>() > WARM_TOOL_BYTES
+    {
+        if warm.pop_front().is_none() {
+            break;
+        }
+    }
 }
 
 pub(crate) fn lock_cell(handle: &TaskHandle) -> std::sync::MutexGuard<'_, TaskCell> {
@@ -2942,15 +2968,17 @@ struct GcPacer {
     limit: usize,
     collect_above: Cell<usize>,
     ops_since_step: Cell<usize>,
+    warm_tools: WarmTools,
 }
 
 impl GcPacer {
-    fn new(lua: Lua, limit: usize) -> Self {
+    fn new(lua: Lua, limit: usize, warm_tools: WarmTools) -> Self {
         Self {
             lua,
             limit,
             collect_above: Cell::new(halfway_to(0, limit)),
             ops_since_step: Cell::new(0),
+            warm_tools,
         }
     }
 
@@ -2960,6 +2988,8 @@ impl GcPacer {
         if self.lua.used_memory() <= self.collect_above.get() {
             return false;
         }
+        // Clear the warm roots first or a full collection keeps them alive.
+        self.warm_tools.borrow_mut().clear();
         self.lua.gc_collect().ok();
         self.collect_above
             .set(halfway_to(self.lua.used_memory(), self.limit));
@@ -3005,9 +3035,9 @@ fn closed_tracker() -> TaskTracker {
 }
 
 impl InflightGate {
-    fn new(lua: Lua) -> Self {
+    fn new(lua: Lua, warm_tools: WarmTools) -> Self {
         Self {
-            gc: GcPacer::new(lua, LUA_MEMORY_LIMIT),
+            gc: GcPacer::new(lua, LUA_MEMORY_LIMIT, warm_tools),
             slots: Arc::new(Semaphore::new(MAX_INFLIGHT_TOOLS)),
             held: closed_tracker(),
         }
@@ -5788,15 +5818,16 @@ async fn run_tool_call(
             // kill warm clicks.
             let mut cell = TaskCell::new(CancelToken::none(), None, None);
             cell.root_buf = Some(root);
-            let mut warm = warm_tools.borrow_mut();
-            warm.push_back(WarmTool {
-                id: id.clone(),
-                handle: Arc::new(Mutex::new(cell)),
-                _claim: scope.bufs_claim(),
-            });
-            if warm.len() > WARM_TOOL_CAP {
-                warm.pop_front();
-            }
+            let bytes = warm_cost(&handle, &reply);
+            push_warm(
+                &warm_tools,
+                WarmTool {
+                    id: id.clone(),
+                    handle: Arc::new(Mutex::new(cell)),
+                    bytes,
+                    _claim: scope.bufs_claim(),
+                },
+            );
         }
     }
     drop(scope);
@@ -5926,7 +5957,7 @@ pub fn spawn(
                     }
                 });
             }
-            let gate = Rc::new(InflightGate::new(rt.lua.clone()));
+            let gate = Rc::new(InflightGate::new(rt.lua.clone(), Rc::clone(&rt.warm_tools)));
             let restores = closed_tracker();
             let (hook_tx, mut hook_rx) = unbounded_channel::<HostHook>();
             {
@@ -6836,7 +6867,7 @@ mod tests {
     }
 
     fn gate() -> InflightGate {
-        InflightGate::new(Lua::new())
+        InflightGate::new(Lua::new(), Default::default())
     }
 
     const MIB: usize = 1024 * 1024;
@@ -6850,7 +6881,11 @@ mod tests {
         // Luau's own GC would free memory behind the pacer's back. A full
         // collect turns it back on, so it gets stopped again after each one.
         lua.gc_stop();
-        let pacer = GcPacer::new(lua.clone(), lua.used_memory() + PACER_HEADROOM);
+        let pacer = GcPacer::new(
+            lua.clone(),
+            lua.used_memory() + PACER_HEADROOM,
+            Default::default(),
+        );
         let alloc = |global: &str, bytes: usize| {
             lua.load(format!("{global} = string.rep('x', {bytes})"))
                 .exec()
@@ -6870,6 +6905,93 @@ mod tests {
             lua.used_memory() < live + PACER_GARBAGE,
             "the garbage is gone, the live heap kept"
         );
+    }
+
+    fn warm_with_bytes(lua: &Lua, id: &str, bytes: usize) -> WarmTool {
+        let scope = TaskScope::new(lua, TaskCell::new(CancelToken::none(), None, None));
+        WarmTool {
+            id: id.to_owned(),
+            handle: TaskCell::new(CancelToken::none(), None, None).into_handle(),
+            bytes,
+            _claim: scope.bufs_claim(),
+        }
+    }
+
+    fn reply_message(result: Result<String, String>) -> ToolCallReply {
+        ToolCallReply {
+            result,
+            snapshot: None,
+            header: None,
+            live_buf: None,
+            format: crate::api::tool::LuaOutputFormat::Plain,
+            annotation: None,
+            written_path: None,
+            diff: None,
+            image: None,
+            state: None,
+            moved: None,
+        }
+    }
+
+    #[test]
+    fn warm_cost_counts_success_and_error_results() {
+        let handle = TaskCell::new(CancelToken::none(), None, None).into_handle();
+        let buf = lock_cell(&handle).bufs.create();
+        buf.buf.append(SnapshotLine::plain("view".into()));
+        let expected = 4 + 2;
+        assert_eq!(
+            warm_cost(&handle, &reply_message(Ok("ok".into()))),
+            expected
+        );
+        assert_eq!(
+            warm_cost(&handle, &reply_message(Err("no".into()))),
+            expected
+        );
+    }
+
+    #[test]
+    fn warm_bytes_evict_the_oldest_entries() {
+        let lua = Lua::new();
+        let warm = WarmTools::default();
+        push_warm(&warm, warm_with_bytes(&lua, "first", 512));
+        push_warm(&warm, warm_with_bytes(&lua, "second", 256));
+        push_warm(&warm, warm_with_bytes(&lua, "large", WARM_TOOL_BYTES));
+        assert!(warm.borrow().len() == 1);
+        assert_eq!(warm.borrow().front().unwrap().id, "large");
+    }
+
+    #[test]
+    fn warm_count_evicts_oldest_independently() {
+        let lua = Lua::new();
+        let warm = WarmTools::default();
+        for index in 0..=WARM_TOOL_CAP {
+            push_warm(&warm, warm_with_bytes(&lua, &index.to_string(), 0));
+        }
+        assert_eq!(warm.borrow().len(), WARM_TOOL_CAP);
+        assert_eq!(warm.borrow().front().unwrap().id, "1");
+    }
+
+    #[test]
+    fn one_huge_body_is_not_warmed() {
+        let lua = Lua::new();
+        let warm = WarmTools::default();
+        push_warm(&warm, warm_with_bytes(&lua, "huge", WARM_TOOL_BYTES + 1));
+        assert!(warm.borrow().is_empty());
+    }
+
+    #[test]
+    fn pressure_clears_warm_roots_and_leaves_allocations_working() {
+        let lua = Lua::new();
+        let warm = WarmTools::default();
+        warm.borrow_mut()
+            .push_back(warm_with_bytes(&lua, "view", 1024));
+        let pacer = GcPacer::new(lua.clone(), lua.used_memory(), warm.clone());
+        lua.load("garbage = string.rep('x', 1024 * 1024)")
+            .exec()
+            .unwrap();
+        assert!(pacer.relieve_pressure());
+        assert!(warm.borrow().is_empty());
+        lua.load("later = 'allocation works'").exec().unwrap();
     }
 
     #[tokio::test]

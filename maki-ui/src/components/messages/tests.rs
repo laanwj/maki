@@ -2033,6 +2033,62 @@ fn live_buf_streams_across_clean_polls() {
     assert_eq!(snapshot.lines.len(), 2);
 }
 
+/// A polled buf whose tool message is gone can never apply its output
+/// again. The poll must evict it instead of reading and warning forever:
+/// a feed that outlives its row once produced half a million warns.
+#[test]
+fn a_polled_buf_whose_tool_message_is_gone_is_evicted() {
+    let buf = Arc::new(maki_agent::SharedBuf::new());
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let panel_id = "gone";
+    panel.tool_start(start(panel_id, BASH_TOOL_NAME));
+    panel.register_live_buf(panel_id.into(), Arc::clone(&buf));
+    // Test-only: drop the already-visible row while its buf is still polled.
+    panel.messages.clear();
+
+    buf.append(snap_line("first"));
+    assert_eq!(panel.poll_live_bufs(), Dirty::YES);
+
+    buf.append(snap_line("second"));
+    assert_eq!(
+        panel.poll_live_bufs(),
+        Dirty::NO,
+        "the buf must be evicted once its snapshot found no tool message"
+    );
+    assert!(panel.live_bufs.is_empty(), "the registration must be gone");
+}
+
+/// A buf can legitimately arrive before its row. Only a row that actually
+/// appeared and was removed is evicted, so this one keeps reporting changes.
+#[test]
+fn a_live_buf_before_its_row_is_not_evicted() {
+    let buf = Arc::new(maki_agent::SharedBuf::new());
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    panel.register_live_buf("pending".into(), Arc::clone(&buf));
+    buf.append(snap_line("first"));
+    assert_eq!(panel.poll_live_bufs(), Dirty::YES);
+    assert!(panel.live_bufs.contains_key("pending"));
+    buf.append(snap_line("second"));
+    assert_eq!(panel.poll_live_bufs(), Dirty::YES);
+    assert!(panel.live_bufs.contains_key("pending"));
+}
+
+#[test]
+fn dropped_snapshot_warnings_are_once_per_kind_and_reset_on_load() {
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let snapshot = BufferSnapshot::from_arc(Arc::new(vec![snap_line("text")]));
+    for _ in 0..4 {
+        panel.tool_snapshot("ghost", snapshot.clone(), None);
+    }
+    assert_eq!(panel.dropped_snapshot_warned.len(), 1);
+    for _ in 0..4 {
+        panel.tool_header_snapshot("ghost", snapshot.clone(), None);
+    }
+    assert_eq!(panel.dropped_snapshot_warned.len(), 2);
+    panel.load_messages(Vec::new());
+    assert!(panel.dropped_snapshot_warned.is_empty());
+}
+
 #[test]
 fn tool_done_without_live_buf_preserves_existing_snapshot() {
     let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());

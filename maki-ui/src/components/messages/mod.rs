@@ -111,6 +111,12 @@ pub struct MessagesPanel {
     /// carries a restore fallback, so we never track the runtime's
     /// warm cache.
     watched_bufs: VecDeque<(String, BufWatch)>,
+    /// Tool ids whose missing snapshot was already reported.
+    dropped_snapshot_warned: HashSet<(String, bool)>,
+    /// A legal buf can arrive before its row; only a formerly visible row's
+    /// leftover feed is orphaned.
+    pre_row_live_bufs: HashSet<String>,
+    seen_tool_rows: HashSet<String>,
     tool_output_lines: ToolOutputLines,
     lua_event_handle: EventHandle,
     restore_event_tx: Option<EventSender>,
@@ -174,6 +180,9 @@ impl MessagesPanel {
             lua_clicks: HashMap::new(),
             live_bufs: HashMap::new(),
             watched_bufs: VecDeque::new(),
+            seen_tool_rows: HashSet::new(),
+            pre_row_live_bufs: HashSet::new(),
+            dropped_snapshot_warned: HashSet::new(),
             tool_output_lines: ui_config.tool_output_lines,
             lua_event_handle,
             restore_event_tx: None,
@@ -269,12 +278,19 @@ impl MessagesPanel {
     }
 
     pub fn load_messages(&mut self, msgs: Vec<DisplayMessage>) {
+        self.seen_tool_rows
+            .extend(msgs.iter().filter_map(|message| match &message.role {
+                DisplayRole::Tool(tool) => Some(tool.id.clone()),
+                _ => None,
+            }));
         self.messages = msgs;
         self.cache.clear();
         self.expanded_tools.clear();
         self.lua_clicks.clear();
         self.live_bufs.clear();
         self.watched_bufs.clear();
+        self.dropped_snapshot_warned.clear();
+        self.pre_row_live_bufs.clear();
         self.rebake_requested.clear();
         self.pending_restores.clear();
         self.highlight_segment = None;
@@ -297,6 +313,8 @@ impl MessagesPanel {
     }
 
     pub fn tool_pending(&mut self, id: String, name: &str) {
+        self.seen_tool_rows.insert(id.clone());
+        self.pre_row_live_bufs.remove(&id);
         self.flush();
         let role = DisplayRole::Tool(Box::new(ToolRole {
             id,
@@ -309,6 +327,8 @@ impl MessagesPanel {
     }
 
     pub fn tool_start(&mut self, event: ToolStartEvent) {
+        self.seen_tool_rows.insert(event.id.clone());
+        self.pre_row_live_bufs.remove(&event.id);
         if let Some(msg) = self.find_tool_msg_mut(&event.id) {
             if let DisplayRole::Tool(t) = &mut msg.role {
                 t.name = Arc::clone(&event.tool);
@@ -1491,7 +1511,7 @@ impl MessagesPanel {
         snapshot: BufferSnapshot,
         is_header: bool,
         theme_gen: Option<u64>,
-    ) {
+    ) -> bool {
         if theme_gen.is_some() {
             // A generation only comes with restore replies. The restore
             // superseded the old live view (and evicted the runtime's
@@ -1499,7 +1519,7 @@ impl MessagesPanel {
             self.stop_watching(tool_id);
         }
         let Some(applied_gen) = self.resolve_snapshot_gen(tool_id, theme_gen) else {
-            return;
+            return false;
         };
         if let Some(msg) = self.find_tool_msg_mut(tool_id) {
             if is_header {
@@ -1511,11 +1531,18 @@ impl MessagesPanel {
             }
             msg.snapshot_theme_gen = applied_gen;
             self.rebuild_tool_segment(tool_id);
+            true
         } else {
-            warn!(
-                tool_id,
-                is_header, "snapshot dropped: no tool message with this id"
-            );
+            if self
+                .dropped_snapshot_warned
+                .insert((tool_id.to_owned(), is_header))
+            {
+                warn!(
+                    tool_id,
+                    is_header, "snapshot dropped: no tool message with this id"
+                );
+            }
+            false
         }
     }
 
@@ -1543,6 +1570,9 @@ impl MessagesPanel {
     /// see [`Self::sync_buf`]. A part's tab registers the same buf again on
     /// every report.
     pub fn register_live_buf(&mut self, id: String, body: Arc<SharedBuf>) {
+        if self.find_tool_msg(&id).is_none() {
+            self.pre_row_live_bufs.insert(id.clone());
+        }
         self.stop_watching(&id);
         self.live_bufs.insert(id.clone(), BufWatch::new(body));
         if self.find_tool_msg(&id).is_some() {
@@ -1566,7 +1596,16 @@ impl MessagesPanel {
             .collect();
         let dirty = Dirty::from(!updated.is_empty());
         for (tool_id, snapshot) in updated {
-            self.store_snapshot(&tool_id, snapshot, false, None);
+            if self.seen_tool_rows.contains(&tool_id) && !self.pre_row_live_bufs.contains(&tool_id)
+            {
+                // The row was there, and its feed outlived it.
+                if !self.store_snapshot(&tool_id, snapshot, false, None) {
+                    self.live_bufs.remove(&tool_id);
+                    self.stop_watching(&tool_id);
+                }
+            } else {
+                self.store_snapshot(&tool_id, snapshot, false, None);
+            }
         }
         dirty
     }

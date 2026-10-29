@@ -41,6 +41,7 @@ type Fields = {
   all_skipped: number,
   expanded: boolean,
   ring_map: { [number]: number },
+  suspend: number,
 }
 export type ToolView = setmetatable<Fields, typeof(ToolView)>
 
@@ -158,6 +159,7 @@ function ToolView.new(buf: Buf, opts: Opts?): ToolView
     all_skipped = 0,
     expanded = false,
     ring_map = {},
+    suspend = 0,
   }, ToolView)
 end
 
@@ -177,6 +179,30 @@ function ToolView.clear(self: ToolView)
   self:flush()
 end
 
+local function flush_if_due(self: ToolView)
+  if self.suspend == 0 then
+    self:flush()
+  end
+end
+
+-- Bulk appends share one flush: a flush per line is O(n * ring) work with a
+-- host call each, holding the Lua thread for the whole batch.
+local function append_all(self: ToolView, lines: { Line })
+  self.suspend = self.suspend + 1
+  local ok, err = pcall(function()
+    for _, line in ipairs(lines) do
+      self:append(line)
+    end
+  end)
+  self.suspend = self.suspend - 1
+  if self.suspend == 0 then
+    self:flush()
+  end
+  if not ok then
+    error(err, 0)
+  end
+end
+
 function ToolView.append(self: ToolView, line: Line)
   line = truncate_line(line, self.max_line_bytes)
   local all_idx
@@ -193,11 +219,13 @@ function ToolView.append(self: ToolView, line: Line)
     if all_idx then
       self.ring_map[self.ring_count] = all_idx
     end
+    flush_if_due(self)
   elseif self.keep == "head" or self.max == 0 then
     self.skipped = self.skipped + 1
     if not self.expanded then
       return
     end
+    flush_if_due(self)
   else
     self.ring[self.ring_start] = line
     if all_idx then
@@ -205,14 +233,12 @@ function ToolView.append(self: ToolView, line: Line)
     end
     self.ring_start = (self.ring_start % self.max) + 1
     self.skipped = self.skipped + 1
+    flush_if_due(self)
   end
-  self:flush()
 end
 
 function ToolView.append_text(self: ToolView, text: string)
-  for _, line in ipairs(maki.split(text, "\n")) do
-    self:append(line)
-  end
+  append_all(self, maki.split(text, "\n"))
 end
 
 -- Append {content} with line numbers, then syntax-highlight it for {ext}
@@ -228,9 +254,11 @@ function ToolView.set_highlight(self: ToolView, content: string, ext: string?): 
   local lines = maki.split(content, "\n")
 
   local fmt = ToolView.line_nr_fmt(#lines) .. " "
+  local numbered = {}
   for idx, line in ipairs(lines) do
-    self:append({ format_line_nr(fmt, idx), { line } })
+    numbered[idx] = { format_line_nr(fmt, idx), { line } }
   end
+  append_all(self, numbered)
 
   maki.async.run(function()
     local highlighted = maki.ui.highlight(content, lang)
@@ -335,9 +363,7 @@ end
 function ToolView.restore_lines(lines: { Line }, opts: Opts?): Buf
   local buf = maki.ui.buf()
   local view = ToolView.new(buf, opts)
-  for _, line in ipairs(lines) do
-    view:append(line)
-  end
+  append_all(view, lines)
   view:finish()
   buf:on("click", function()
     view:toggle()

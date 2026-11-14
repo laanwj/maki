@@ -41,6 +41,17 @@ Cheapest first, and scope to the crate you touched while iterating:
 
 Read `justfile` for more.
 
+## Toolchain pins
+
+- stylua (Lua formatting, `just fmt-check`): `.stylua.toml` sets
+  `syntax = "Luau"`, which a default `cargo install stylua` build rejects
+  (syntax variants are cargo features). Use the release binary CI
+  downloads, or `cargo install stylua --version 2.6.0 --locked --features luau`.
+  Version pinned as `STYLUA_VERSION` in `.github/workflows/rust.yml`.
+- ruff and ty (`just pylint` on `scripts/`): pinned as `RUFF_VERSION` /
+  `TY_VERSION` in `.github/workflows/python.yml`, kept current by renovate.
+
+
 Dev builds skip debug info for deps and vendored C (our crates keep it); to debug into a dep set `[profile.dev.package.<name>] debug = true`.
 
 ## Nix

@@ -472,7 +472,7 @@ impl ToolRegistry {
     pub fn resolve_header(&self, name: &str, input: &Value) -> String {
         self.start_header(name, input)
             .map(|header| header.into_ready().text())
-            .unwrap_or_else(|| name.to_owned())
+            .unwrap_or_else(|| super::fallback_summary(name, input))
     }
 
     /// The header of a call to `name`, which a plugin tool answers later.

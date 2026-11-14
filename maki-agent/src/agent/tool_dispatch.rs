@@ -1159,7 +1159,14 @@ async fn run_local_tool(
     origin: CallOrigin,
 ) -> ToolDoneEvent {
     let tool_id: Arc<str> = Arc::from(name);
-    emit_raw_start(ctx, origin, &id, &tool_id, name.to_owned(), input);
+    emit_raw_start(
+        ctx,
+        origin,
+        &id,
+        &tool_id,
+        crate::tools::fallback_summary(name, input),
+        input,
+    );
     let tool_ctx = ToolContext {
         tool_use_id: Some(id.clone()),
         ..ctx.clone()
@@ -3018,7 +3025,7 @@ mod tests {
             panic!("expected ToolStart, got {:?}", envelope.event);
         };
         assert_eq!(start.tool.as_ref(), "local_echo");
-        assert_eq!(start.summary, "local_echo");
+        assert_eq!(start.summary, r#"{"path":"/a"}"#);
         assert_eq!(start.raw_input, Some(input));
     }
 

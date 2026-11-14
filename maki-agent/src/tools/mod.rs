@@ -337,6 +337,15 @@ pub type LocalToolResult = BoxFuture<'static, Result<String, String>>;
 pub type LocalToolFn = Arc<dyn Fn(Value, ToolContext) -> LocalToolResult + Send + Sync>;
 pub type LocalTools = Arc<HashMap<String, LocalTool>>;
 
+/// The row summary for a call no registered tool can answer — a local tool,
+/// or one whose input no longer parses: show what the call carried.
+pub fn fallback_summary(name: &str, input: &Value) -> String {
+    match input {
+        Value::Object(map) if !map.is_empty() => input.to_string(),
+        _ => name.to_owned(),
+    }
+}
+
 /// A tool the session's host supplies: an ACP client tool, a subagent's
 /// `structured_output`. Dispatch puts it ahead of the registry, so it carries
 /// its own audience: a host tool must not reach a sandbox by wearing the name

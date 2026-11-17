@@ -248,7 +248,7 @@ maki.api.register_tool({
 }
 
 #[test]
-fn print_attachments_read_executor_resources_until_the_provider_call() {
+fn print_mentions_stay_plain_text_and_images_read_executor_resources() {
     use base64::Engine;
     use std::io::Cursor;
 
@@ -331,39 +331,12 @@ fn print_attachments_read_executor_resources_until_the_provider_call() {
     let recorded = requests.lock().unwrap();
     assert_eq!(recorded.len(), 1);
     let request = recorded[0].json().to_string();
-    assert!(request.contains(EXECUTOR_TEXT), "{request}");
-    assert!(request.contains(&encoded_png), "{request}");
-    assert!(!request.contains(BRAIN_TEXT), "{request}");
+    // The mention rides along as the typed text, and only --image reads a
+    // file: neither workspace's note.txt contents reach the provider.
     assert!(request.contains("read @note.txt"), "{request}");
-    drop(recorded);
-
-    fs::write(workspace.join("payload.bin"), [0, 255, 1]).unwrap();
-    let refused = child_command(&home, &brain)
-        .env("OFFLINE_SDK_API_KEY", "offline-test-only")
-        .args([
-            "--print",
-            "--output-format",
-            "json",
-            "--model",
-            MODEL_SPEC,
-            "--yolo",
-            "--executor-socket",
-            socket.to_str().unwrap(),
-            "read @payload.bin",
-        ])
-        .output()
-        .unwrap();
-    let refused_result: Value = serde_json::from_slice(&refused.stdout).unwrap();
-    assert_eq!(refused_result["is_error"], true);
-    assert!(
-        refused_result["result"]
-            .as_str()
-            .is_some_and(|text| text.contains("binary resource")),
-        "stdout={} stderr={}",
-        String::from_utf8_lossy(&refused.stdout),
-        String::from_utf8_lossy(&refused.stderr)
-    );
-    assert_eq!(requests.lock().unwrap().len(), 1);
+    assert!(request.contains(&encoded_png), "{request}");
+    assert!(!request.contains(EXECUTOR_TEXT), "{request}");
+    assert!(!request.contains(BRAIN_TEXT), "{request}");
 }
 
 #[test]

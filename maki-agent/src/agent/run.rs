@@ -319,25 +319,6 @@ impl<'h> Agent<'h> {
         self
     }
 
-    async fn with_executor_resources(&self, message: Message) -> Result<Message, AgentError> {
-        let (Some(session), Some(workspace)) = (&self.mcp, &self.cwd_override) else {
-            return Ok(message);
-        };
-        match self
-            .cancel
-            .race(crate::mcp::resources::attach_executor_resources(
-                session, workspace, message,
-            ))
-            .await
-        {
-            Err(_) => Err(AgentError::Cancelled),
-            Ok(Err(error)) => Err(AgentError::Config {
-                message: format!("executor attachment failed: {error}"),
-            }),
-            Ok(Ok(message)) => Ok(message),
-        }
-    }
-
     /// Cancellation is an ending, not a failure: it comes back as
     /// `Ok(DoneReason::Cancelled)` so callers only report real errors.
     pub async fn run(&mut self, input: AgentInput) -> Result<DoneReason, AgentError> {
@@ -386,21 +367,11 @@ impl<'h> Agent<'h> {
                     refreshed => refreshed?,
                 }
             }
-            let kept = match kept {
-                Some(text) => {
-                    self.history.offer_title_source(&message, &text);
-                    prompt = Some(text.clone());
-                    let message = Message::user_with_images(text, images);
-                    match self.with_executor_resources(message).await {
-                        Err(AgentError::Cancelled) => {
-                            return self.finish(Err(AgentError::Cancelled));
-                        }
-                        Err(error) => return Err(error),
-                        Ok(message) => Some(message),
-                    }
-                }
-                None => None,
-            };
+            let kept = kept.map(|text| {
+                self.history.offer_title_source(&message, &text);
+                prompt = Some(text.clone());
+                Message::user_with_images(text, images)
+            });
             self.land_input(preamble, kept, true)?;
         }
         let Some(message) = prompt else {
@@ -1427,14 +1398,10 @@ impl<'h> Agent<'h> {
                     let kept = self
                         .filter_user_message(&input.message, input.images.len(), input.source)
                         .await?;
-                    let message = match kept {
-                        Some(text) => {
-                            self.history.offer_title_source(&input.message, &text);
-                            let message = interrupt_message(text, input.images, input.source);
-                            Some(self.with_executor_resources(message).await?)
-                        }
-                        None => None,
-                    };
+                    let message = kept.map(|text| {
+                        self.history.offer_title_source(&input.message, &text);
+                        interrupt_message(text, input.images, input.source)
+                    });
                     if message.is_some() {
                         self.mode = input.mode;
                         self.plan_path = input.plan_path;
@@ -5143,6 +5110,28 @@ mod tests {
             steers(&drain_events(&mut event_rx)),
             [(SteerKind::MessageRewritten, REWRITTEN.to_owned())]
         );
+    }
+
+    #[tokio::test]
+    async fn mention_text_does_not_read_executor_resources() {
+        const INPUT: &str = "read @definitely-not-present.rs";
+        let mut history = History::new(Vec::new());
+        let (mut agent, _event_rx) = make_agent(
+            MockProvider::new(vec![text_response(StopReason::EndTurn)]),
+            &mut history,
+        );
+        agent.mcp = Some(stub_session(&[]));
+        agent.cwd_override = Some("/workspace".into());
+
+        agent
+            .run(AgentInput {
+                message: INPUT.into(),
+                ..default_input()
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(history.as_slice()[0].user_text(), Some(INPUT));
     }
 
     /// Context a layer wraps around the prompt must not name the session, but

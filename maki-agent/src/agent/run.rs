@@ -1219,7 +1219,7 @@ impl<'h> Agent<'h> {
         {
             return Ok(());
         }
-        info!(context_size, "auto-compacting");
+        info!(context_size, session_id = ?self.session_id, "auto-compacting");
         self.compact_now(CompactReason::Auto).await
     }
 
@@ -3619,13 +3619,19 @@ mod tests {
     #[test_case(true ; "carried_over")]
     #[tokio::test]
     async fn plan_mode_survives_compaction(carried: bool) {
-        let (prior, replies) = if carried {
+        let (prior, replies): (Vec<Message>, Vec<StreamResponse>) = if carried {
             let prior = (0..OVERFLOW_CHUNKS)
                 .map(|i| Message::user(format!("{OVERFLOW_CHUNK}{i}")))
                 .collect();
-            (prior, 2)
+            (
+                prior,
+                vec![summary_response(), text_response(StopReason::EndTurn)],
+            )
         } else {
-            (Vec::new(), 3)
+            (
+                Vec::new(),
+                (0..3).map(|_| text_response(StopReason::EndTurn)).collect(),
+            )
         };
         let mut h = Harness::new(prior);
         if carried {
@@ -3635,9 +3641,6 @@ mod tests {
             mode: AgentMode::Plan(PLAN_FILE.into()),
             ..default_input()
         };
-        let replies = (0..replies)
-            .map(|_| text_response(StopReason::EndTurn))
-            .collect();
         h.run(input, replies, |agent| {
             if carried {
                 agent.auto_compact = true;
@@ -3878,7 +3881,7 @@ mod tests {
             instructions: None,
             reason: CompactReason::Manual,
         }],
-        vec![tool_call_response("glob", "t1"), text_response(StopReason::EndTurn), text_response(StopReason::EndTurn)]
+        vec![tool_call_response("glob", "t1"), summary_response(), text_response(StopReason::EndTurn)]
         ; "compaction_via_interrupt_source"
     )]
     #[tokio::test]
@@ -4009,7 +4012,7 @@ mod tests {
     /// not price it at fast rates, even when the summary turns out unusable
     /// and its retry is paid for too.
     #[test_case(|| text_response(StopReason::EndTurn), 1 ; "usable_summary")]
-    #[test_case(thinking_response, 2 ; "unusable_summary_and_its_retry")]
+    #[test_case(thinking_response, 3 ; "unusable_summary_and_its_retry")]
     #[tokio::test]
     async fn fast_session_bills_compaction_at_standard_rates(
         response: fn() -> StreamResponse,
@@ -4059,8 +4062,22 @@ mod tests {
         };
         let totals = agent.ledger.totals();
         assert_eq!(totals.usage, billed);
-        assert_eq!(totals.cost, agent.model.billed_cost(&billed, false));
-        assert_eq!(totals.list_cost, agent.model.list_cost(&billed, false));
+        // The ledger banks each attempt separately, so the summed float can sit
+        // a ulp off the one-shot pricing of the total.
+        let priced = agent.model.billed_cost(&billed, false);
+        let gap = match (totals.cost, priced) {
+            (Some(a), Some(b)) => (a - b).abs(),
+            (None, None) => 0.0,
+            _ => f64::INFINITY,
+        };
+        assert!(gap < 1e-9, "{:?} vs {priced:?}", totals.cost);
+        let list_priced = agent.model.list_cost(&billed, false);
+        let list_gap = match (totals.list_cost, list_priced) {
+            (Some(a), Some(b)) => (a - b).abs(),
+            (None, None) => 0.0,
+            _ => f64::INFINITY,
+        };
+        assert!(list_gap < 1e-9, "{:?} vs {list_priced:?}", totals.list_cost);
     }
 
     #[test_case(true,  170_000, true  ; "enabled_and_over_threshold")]
@@ -4108,6 +4125,9 @@ mod tests {
     const DEFER_GAUGE: u32 = 170_000;
     const PENDING_PROMPT: &str = "fix the flaky test in run.rs";
     const NEXT_PROMPT: &str = "now do the next thing";
+    /// Passes the summary gate: the transcripts these tests summarize hold
+    /// hundreds of messages, so a terse mock reply no longer stands.
+    const SUMMARY: &str = "---\n## Goal\nFix the flaky test in run.rs\n\n## Instructions\n- Keep the failing test names\n- No refactors along the way\n\n## Discoveries\nThe race comes from the gauge reading a transcript the run already replaced\n\n## Accomplished\n- Reproduced it twice, then fixed it; the suite is green\n\n## Relevant files / directories\n- maki-agent/src/agent/run.rs\n---";
     const COMPACT_FIRST_MSG: &str =
         "a resumed session over the threshold must compact before its first request";
     const PROMPT_KEPT_MSG: &str =
@@ -4123,10 +4143,7 @@ mod tests {
             .collect();
         let mut history = History::new(prior);
         let (mut agent, mut event_rx) = make_agent(
-            MockProvider::new(vec![
-                text_response(StopReason::EndTurn),
-                text_response(StopReason::EndTurn),
-            ]),
+            MockProvider::new(vec![summary_response(), text_response(StopReason::EndTurn)]),
             &mut history,
         );
         agent.model = Arc::new(small_context_model(TINY_CONTEXT_WINDOW, TINY_MAX_OUTPUT));
@@ -5849,7 +5866,6 @@ mod tests {
     }
 
     const CARRIED: &str = "answer this next";
-    const SUMMARY: &str = "We fixed the flaky test in run.rs";
 
     /// The carried prompt already says what to do next, so the layer's words
     /// follow it and the generic nudge stays out.

@@ -20,5 +20,7 @@ Stick to this template:
 [Structured list of relevant files that have been read, edited, or created]
 
 ## Todo list
-[If a todo list was in use, repeat it here verbatim with each item's current status; it must be kept up to date with todo_write after continuing. Otherwise omit this section]
+[If a todo list is in use, repeat it here verbatim with each item's current status; it must be kept up to date with todo_write after continuing. Otherwise omit this section]
 ---
+
+Your response must be the summary itself: it starts with the opening `---` line, ends with the closing `---` line, and holds nothing outside the template. Never announce, describe, or acknowledge the summary you are about to write. A reply that says "I'll summarize ..." is not a summary.

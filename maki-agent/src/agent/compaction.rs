@@ -7,7 +7,7 @@ use maki_config::AgentConfig;
 use maki_providers::retry::RetryPolicy;
 use maki_providers::{
     ContentBlock, ContextGauge, IMAGE_PLACEHOLDER, Message, Model, RequestOptions, Role,
-    StreamResponse,
+    StopReason, StreamResponse,
 };
 use serde_json::{Value, json};
 use tracing::{info, warn};
@@ -48,8 +48,18 @@ const MAX_RESERVED_PERCENT: u32 = 50;
 /// build log to Lua for every result of a long session would cost more than
 /// the layer saves. `bytes` still tells the full size.
 const PREPARE_TEXT_MAX: usize = 4 * 1024;
-/// Overflow pruning and the empty summary retry share this budget.
+/// Overflow pruning and unusable-summary retries share this budget.
 const MAX_SUMMARY_ATTEMPTS: u32 = 3;
+/// A summary replaces the transcript it summarizes, so only transcripts worth
+/// protecting are gated. Below these, any non-empty reply still stands.
+const GATE_MIN_MESSAGES: usize = 8;
+const GATE_MIN_SOURCE_BYTES: usize = 16 * 1024;
+/// The shortest reply that can hold the template's sections with any content
+/// in them.
+const MIN_SUMMARY_CHARS: usize = 256;
+/// The corrective prompt quotes the rejected reply so the model can see what
+/// to fix, capped so a rambling refusal cannot tax the retry.
+const REJECTED_QUOTE_MAX: usize = 2 * 1024;
 
 pub(super) const FIELD_SKIP: &str = "skip";
 const FIELD_REASON: &str = "reason";
@@ -201,6 +211,66 @@ pub(super) fn continue_message(added: Option<&str>) -> String {
     }
 }
 
+/// Why a reply cannot stand in for the transcript it is about to replace.
+/// Compaction is the one request whose output becomes the session's entire
+/// memory: a reply that only announces or gestures at a summary is a failure,
+/// because continuing on it throws away the work compaction exists to keep.
+fn validate_summary(
+    text: &str,
+    stop_reason: Option<StopReason>,
+    source: &[Message],
+) -> Result<(), String> {
+    match stop_reason {
+        Some(StopReason::MaxTokens) => {
+            return Err("the reply was cut off by the output budget".into());
+        }
+        Some(StopReason::ToolUse) => {
+            return Err("the reply stopped to call a tool".into());
+        }
+        Some(StopReason::EndTurn) | None => {}
+    }
+    if source.len() < GATE_MIN_MESSAGES && source_bytes(source) < GATE_MIN_SOURCE_BYTES {
+        return Ok(());
+    }
+    let chars = text.chars().count();
+    if chars < MIN_SUMMARY_CHARS {
+        return Err(format!("{chars} chars cannot carry this transcript"));
+    }
+    if !text.trim_start().starts_with("---") && !text.contains("## ") {
+        return Err("the reply has none of the template's markers (`---`, `##`)".into());
+    }
+    Ok(())
+}
+
+fn source_bytes(messages: &[Message]) -> usize {
+    messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .map(|block| match block {
+            ContentBlock::Text { text } => text.len(),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// The retry hands the model its rejected reply and the rule it broke, so the
+/// next attempt writes the summary instead of re-announcing it.
+fn corrective_message(reason: &str, rejected: Option<&str>) -> String {
+    let quote = match rejected.map(str::trim).filter(|text| !text.is_empty()) {
+        Some(text) => format!(
+            " The reply being rejected was:\n\n{}\n\n",
+            text.chars().take(REJECTED_QUOTE_MAX).collect::<String>()
+        ),
+        None => " The reply being rejected contained no summary text.\n\n".into(),
+    };
+    format!(
+        "That reply is not the summary itself ({reason}).{quote}Write the summary \
+         now, as the template asks: the entire response is the filled-in template \
+         from the opening `---` to the closing `---`, with no announcement, \
+         preamble, or commentary in it."
+    )
+}
+
 pub(super) struct Compacted {
     pub summary: String,
     pub duration: Duration,
@@ -240,7 +310,6 @@ pub(super) async fn compact_history(
     compaction_history.push(Message::user(summary_prompt(config, instructions)));
 
     let empty_tools = serde_json::json!([]);
-    let mut retried_empty = false;
     let mut attempt = 0;
 
     loop {
@@ -277,28 +346,51 @@ pub(super) async fn compact_history(
                     model.list_cost(&response.usage, false),
                 );
                 let stop_reason = response.stop_reason;
+                let rejected_text = response.message.first_text_content().map(str::to_owned);
                 match finish_compact(
                     response, history, summarized, event_tx, model, hooks, config,
                 ) {
-                    // Just once. This is the biggest request a session sends,
-                    // and a model that comes back empty twice, say because its
-                    // thinking eats the whole budget, will keep doing it.
-                    Err(AgentError::EmptySummary) if can_retry && !retried_empty => {
-                        retried_empty = true;
+                    // This is the biggest request a session sends, so the
+                    // retries are bounded and the last failure surfaces as an
+                    // error that leaves the transcript as it was. A session
+                    // stopped on a failed compaction is recoverable; one that
+                    // continued on a rejected summary is not. Provider errors
+                    // never reach this arm; they abort the compaction below.
+                    Err(e)
+                        if can_retry
+                            && matches!(
+                                e,
+                                AgentError::EmptySummary | AgentError::SummaryRejected { .. }
+                            ) =>
+                    {
+                        let reason = match &e {
+                            AgentError::SummaryRejected { reason } => reason.clone(),
+                            AgentError::EmptySummary => "no summary text".into(),
+                            _ => unreachable!("the guard admits only summary failures"),
+                        };
                         warn!(
                             attempt,
                             model = %model.id,
+                            session_id = ?hooks.session_id,
                             ?stop_reason,
-                            "compaction returned no summary text, retrying"
+                            reason = %reason,
+                            "unusable compaction summary, retrying with a corrective prompt"
                         );
+                        compaction_history.push(Message::user(corrective_message(
+                            &reason,
+                            rejected_text.as_deref(),
+                        )));
                     }
                     result => {
                         let (summary, carried) = result?;
                         let duration = compact_start.elapsed();
                         info!(
                             model = %model.id,
+                            session_id = ?hooks.session_id,
                             duration_ms = duration.as_millis() as u64,
                             attempt,
+                            summary_chars = summary.chars().count(),
+                            ?stop_reason,
                             "compaction completed"
                         );
                         return Ok(Compacted {
@@ -393,6 +485,13 @@ fn finish_compact(
     let Some(summary) = summary else {
         return Err(AgentError::EmptySummary);
     };
+    if let Err(reason) = validate_summary(
+        &summary,
+        response.stop_reason,
+        &history.as_slice()[..summarized],
+    ) {
+        return Err(AgentError::SummaryRejected { reason });
+    }
 
     let (new_history, summary_len) = rebuild_history(
         response.message,
@@ -1082,7 +1181,7 @@ mod tests {
                 ..Default::default()
             })
         };
-        let provider = MockProvider::new(vec![empty(), empty()]);
+        let provider = MockProvider::new(vec![empty(), empty(), empty()]);
         let mut history = History::new(vec![Message::user(KEPT_TEXT.into())]);
         let mut gauge = ContextGauge::restored(SUMMARISED_PROMPT);
         let (raw_tx, mut rx) = unbounded_channel();
@@ -1120,12 +1219,13 @@ mod tests {
         let [
             AgentEvent::CompactionStarted,
             AgentEvent::TurnComplete(first),
-            AgentEvent::TurnComplete(retry),
+            AgentEvent::TurnComplete(second),
+            AgentEvent::TurnComplete(last),
         ] = events.as_slice()
         else {
             panic!("{events:?}");
         };
-        for turn in [first, retry] {
+        for turn in [first, second, last] {
             assert_eq!(turn.context_size, Some(SUMMARISED_PROMPT));
             assert_eq!(turn.context_window, model.context_window);
         }
@@ -1238,6 +1338,198 @@ mod tests {
         } else {
             assert!(matches!(result, Err(AgentError::EmptySummary)));
         }
+    }
+
+    const ANNOUNCEMENT: &str = "I'll summarize the current recovery state, including the unfinished Bloom and monsterball corrections, so the next session can continue without discarding any work.";
+    const GOOD_SUMMARY: &str = "---\n## Goal\nFix the controller lifetime\n\n## Instructions\n- Keep the failing test names\n- No refactors along the way\n\n## Discoveries\nThe reset raced the popup: the per-level path fired before the allowed graphics write landed\n\n## Accomplished\n- Reproduced it twice, then fixed it; the suite is green at 34 passing tests\n\n## Relevant files / directories\n- src/Viewer.cpp\n- src/Monsterball.cpp\n---";
+
+    fn big_history() -> History {
+        History::new(
+            (0..GATE_MIN_MESSAGES)
+                .map(|i| Message::user(format!("turn {i}: some work happened here")))
+                .collect(),
+        )
+    }
+
+    fn reply_with(text: &str, stop: StopReason) -> Result<StreamResponse, AgentError> {
+        Ok(StreamResponse {
+            message: Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text { text: text.into() }],
+                ..Default::default()
+            },
+            usage: TokenUsage::default(),
+            stop_reason: Some(stop),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn validate_summary_rejects_the_failure_shapes() {
+        let source: Vec<Message> = (0..GATE_MIN_MESSAGES)
+            .map(|i| Message::user(format!("turn {i}")))
+            .collect();
+        let cut = validate_summary(GOOD_SUMMARY, Some(StopReason::MaxTokens), &source);
+        assert!(cut.unwrap_err().contains("cut off"));
+        let tool_stop = validate_summary(GOOD_SUMMARY, Some(StopReason::ToolUse), &source);
+        assert!(tool_stop.unwrap_err().contains("tool"));
+        let short = validate_summary(ANNOUNCEMENT, Some(StopReason::EndTurn), &source);
+        assert!(short.unwrap_err().contains("cannot carry"));
+        let templateless = validate_summary(
+            &"x".repeat(MIN_SUMMARY_CHARS + 1),
+            Some(StopReason::EndTurn),
+            &source,
+        );
+        assert!(templateless.unwrap_err().contains("markers"));
+        assert!(validate_summary(GOOD_SUMMARY, Some(StopReason::EndTurn), &source).is_ok());
+        assert!(validate_summary(GOOD_SUMMARY, None, &source).is_ok());
+        let small = [Message::user("hi".into())];
+        assert!(
+            validate_summary("We fixed it", Some(StopReason::EndTurn), &small).is_ok(),
+            "a small transcript has little to lose, any non-empty reply stands"
+        );
+    }
+
+    /// The incident shape: a transcript worth protecting answered with an
+    /// announcement of intent instead of the summary.
+    #[tokio::test]
+    async fn an_announcing_summary_is_corrected_on_the_retry() {
+        let provider = MockProvider::new(vec![
+            reply_with(ANNOUNCEMENT, StopReason::EndTurn),
+            reply_with(GOOD_SUMMARY, StopReason::EndTurn),
+        ]);
+        let mut history = big_history();
+
+        summarize(
+            &provider,
+            &mut history,
+            &mut ContextGauge::default(),
+            &AgentConfig::default(),
+            None,
+            &CancelToken::none(),
+        )
+        .await
+        .unwrap();
+
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2, "one rejection, one corrective retry");
+        assert_eq!(
+            requests[1].len(),
+            requests[0].len() + 1,
+            "the retry adds the corrective prompt and nothing else"
+        );
+        let corrective = requests[1]
+            .last()
+            .expect("the retry carries a corrective prompt");
+        assert!(matches!(corrective.role, Role::User));
+        let text = corrective
+            .first_text_content()
+            .expect("the corrective prompt is text");
+        assert!(text.starts_with("That reply is not the summary itself"));
+        assert!(
+            text.contains(ANNOUNCEMENT),
+            "the corrective prompt quotes the rejected reply"
+        );
+        assert!(
+            text.contains("`---`"),
+            "the corrective prompt restates the template"
+        );
+        assert_eq!(
+            history.as_slice()[1].first_text_content(),
+            Some(GOOD_SUMMARY),
+            "the accepted summary replaces the announcement"
+        );
+    }
+
+    /// Three refusals in a row end the compaction with the transcript intact
+    /// and the reason surfaced, never with the refusal swapped in as the
+    /// summary.
+    #[tokio::test]
+    async fn compaction_fails_loudly_when_no_attempt_summarizes() {
+        let provider = MockProvider::new(vec![
+            reply_with(ANNOUNCEMENT, StopReason::EndTurn),
+            reply_with(ANNOUNCEMENT, StopReason::EndTurn),
+            reply_with(ANNOUNCEMENT, StopReason::EndTurn),
+        ]);
+        let mut history = big_history();
+
+        let result = summarize(
+            &provider,
+            &mut history,
+            &mut ContextGauge::default(),
+            &AgentConfig::default(),
+            None,
+            &CancelToken::none(),
+        )
+        .await;
+
+        assert!(matches!(
+            result,
+            Err(AgentError::SummaryRejected { reason }) if reason.contains("cannot carry")
+        ));
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), MAX_SUMMARY_ATTEMPTS as usize);
+        assert_eq!(history.len(), GATE_MIN_MESSAGES, "the transcript survives");
+        assert_eq!(
+            history.as_slice()[0].first_text_content(),
+            Some("turn 0: some work happened here")
+        );
+    }
+
+    /// A reply the output budget cut off is not a summary either, whatever it
+    /// looks like.
+    #[tokio::test]
+    async fn a_truncated_summary_is_rejected() {
+        let provider = MockProvider::new(vec![
+            reply_with(GOOD_SUMMARY, StopReason::MaxTokens),
+            reply_with(GOOD_SUMMARY, StopReason::EndTurn),
+        ]);
+        let mut history = big_history();
+
+        summarize(
+            &provider,
+            &mut history,
+            &mut ContextGauge::default(),
+            &AgentConfig::default(),
+            None,
+            &CancelToken::none(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            provider.requests.lock().unwrap().len(),
+            2,
+            "the truncated reply is rejected and retried"
+        );
+    }
+
+    /// Small transcripts keep the old contract: any non-empty reply is a
+    /// summary, because there is little to lose.
+    #[tokio::test]
+    async fn a_small_transcript_accepts_a_terse_summary() {
+        let provider = MockProvider::new(vec![reply_with(
+            "We fixed the flaky test in run.rs",
+            StopReason::EndTurn,
+        )]);
+        let mut history = History::new(vec![Message::user("first".into())]);
+
+        summarize(
+            &provider,
+            &mut history,
+            &mut ContextGauge::default(),
+            &AgentConfig::default(),
+            None,
+            &CancelToken::none(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(provider.requests.lock().unwrap().len(), 1);
+        assert_eq!(
+            history.as_slice()[1].first_text_content(),
+            Some("We fixed the flaky test in run.rs")
+        );
     }
 
     #[tokio::test]

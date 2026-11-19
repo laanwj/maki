@@ -1739,7 +1739,8 @@ fn register_tool_from_lua(
     let audiences: Option<mlua::Table> = spec.opt("audiences").ok().flatten();
 
     let schema_val: Value = lua.from_value(schema_table)?;
-    let param_schema = try_from_json(&schema_val).map_err(mlua::Error::runtime)?;
+    let param_schema = try_from_json(&schema_val)
+        .map_err(|e| mlua::Error::runtime(format!("register_tool: '{name}' schema: {e}")))?;
 
     if !spec.get::<LuaValue>("permission_scope")?.is_nil() {
         return Err(mlua::Error::runtime(

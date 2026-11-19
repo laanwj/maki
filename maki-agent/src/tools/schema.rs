@@ -65,6 +65,28 @@ impl ParamKind {
             Self::Object => "object",
         }
     }
+
+    /// The wire names of the primitive kinds, the only members a union can
+    /// hold: array and object would need nested schemas.
+    fn from_type_name(name: &str) -> Option<Self> {
+        match name {
+            "null" => Some(Self::Null),
+            "boolean" => Some(Self::Bool),
+            "integer" => Some(Self::Integer),
+            "number" => Some(Self::Number),
+            "string" => Some(Self::String),
+            _ => None,
+        }
+    }
+
+    /// Whether `name` is one of the seven type names the JSON Schema
+    /// vocabulary defines, so an unknown one is a typo and not a synonym.
+    fn is_wire_type_name(name: &str) -> bool {
+        matches!(
+            name,
+            "null" | "boolean" | "integer" | "number" | "string" | "array" | "object"
+        )
+    }
 }
 
 impl Display for ParamKind {
@@ -96,6 +118,13 @@ pub enum ParamSchema {
         aliases: &'static [(&'static str, &'static str)],
         /// Guidance for the model when the value is not a variant.
         hint: &'static str,
+        description: &'static str,
+    },
+    /// `"type": ["string", "integer", ...]`: a value of any listed kind.
+    /// Only primitive kinds are representable; a `type` array naming
+    /// anything else is read as [`ParamSchema::Any`].
+    Union {
+        kinds: &'static [ParamKind],
         description: &'static str,
     },
     Array {
@@ -135,6 +164,13 @@ pub fn to_json_schema(s: &ParamSchema) -> Value {
             ..
         } => {
             let mut v = json!({ "type": "string", "enum": variants });
+            if !description.is_empty() {
+                v["description"] = json!(description);
+            }
+            v
+        }
+        ParamSchema::Union { kinds, description } => {
+            let mut v = json!({ "type": kinds.iter().map(|k| k.as_str()).collect::<Vec<_>>() });
             if !description.is_empty() {
                 v["description"] = json!(description);
             }
@@ -302,6 +338,13 @@ fn build_schema(v: &Value) -> Result<&'static ParamSchema, String> {
         }
         Some("object") if v.get("properties").is_none() => ParamSchema::OpenObject { description },
         Some("object") => parse_object_schema(v, description)?,
+        Some("null") => ParamSchema::Primitive {
+            kind: ParamKind::Null,
+            description,
+        },
+        // A present but unrecognized name is a typo, and guessing it as
+        // `Any` would silently drop the anchor the author meant to declare.
+        Some(unknown) => return Err(format!("unknown type '{unknown}'")),
         // A schema that spells out `properties` but forgets `type` is an object
         // and nothing else. Reading it as "any value" used to throw the whole
         // parameter list away, so the tool quietly arrived with no arguments.
@@ -318,6 +361,47 @@ fn build_schema(v: &Value) -> Result<&'static ParamSchema, String> {
                 );
                 ParamSchema::Any { description }
             })
+        }
+        // A `type` array is a union of primitive kinds. Kinds that need
+        // nested schemas (array, object) are not representable; the whole
+        // array is read as `Any`, which is what it was before unions.
+        // Members that are not known type names are refused rather than
+        // guessed at.
+        None if v.get("type").is_some_and(Value::is_array) => {
+            let members = v["type"]
+                .as_array()
+                .expect("type is an array, per the guard")
+                .iter()
+                .map(|m| {
+                    m.as_str()
+                        .ok_or_else(|| "type array members must be strings".to_string())
+                })
+                .collect::<Result<Vec<&str>, String>>()?;
+            if members.is_empty() {
+                return Err("type array must not be empty".to_string());
+            }
+            for &name in &members {
+                if !ParamKind::is_wire_type_name(name) {
+                    return Err(format!("unknown type '{name}'"));
+                }
+            }
+            let kinds: Vec<ParamKind> = members
+                .iter()
+                .copied()
+                .filter_map(ParamKind::from_type_name)
+                .collect();
+            if kinds.len() == members.len() {
+                ParamSchema::Union {
+                    kinds: Box::leak(kinds.into_boxed_slice()),
+                    description,
+                }
+            } else {
+                ParamSchema::Any { description }
+            }
+        }
+        // Same for a `type` that is neither a name nor an array of them.
+        None if v.get("type").is_some() => {
+            return Err("type must be a string or an array of strings".to_string());
         }
         _ => ParamSchema::Any { description },
     };
@@ -344,7 +428,8 @@ fn parse_object_schema(v: &Value, description: &'static str) -> Result<ParamSche
                     .get("required")
                     .and_then(|r| r.as_bool())
                     .unwrap_or(false);
-                let static_schema: &'static ParamSchema = build_schema(sub)?;
+                let static_schema: &'static ParamSchema =
+                    build_schema(sub).map_err(|e| format!("property '{name}': {e}"))?;
                 let is_required = inline_required || required.contains(&name.as_str());
                 let aliases: &'static [&'static str] = match sub.get("alias") {
                     Some(Value::String(s)) => {
@@ -446,6 +531,10 @@ pub enum ToolInputErrorKind {
         got: ParamKind,
         preview: Option<String>,
     },
+    TypeMismatchUnion {
+        expected: &'static [ParamKind],
+        got: ParamKind,
+    },
     NotInEnum {
         expected: &'static [&'static str],
         got: String,
@@ -514,6 +603,14 @@ impl Display for ToolInputError {
                     write!(f, " Preview: {p}")?;
                 }
                 Ok(())
+            }
+            ToolInputErrorKind::TypeMismatchUnion { expected, got } => {
+                let names = expected
+                    .iter()
+                    .map(|k| k.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" or ");
+                write!(f, "expected {names}, got {got}")
             }
             ToolInputErrorKind::NotInEnum {
                 expected,
@@ -599,6 +696,7 @@ fn walk(schema: &ParamSchema, value: Value, path: &mut JsonPath) -> Result<Value
             hint,
             ..
         } => validate_enum(variants, aliases, hint, value, path),
+        ParamSchema::Union { kinds, .. } => validate_union(kinds, value, path),
         ParamSchema::Array { items, .. } => validate_array(items, value, path),
         ParamSchema::Object { properties, .. } => validate_object(properties, value, path),
         ParamSchema::OpenObject { .. } => coerce_container(value, ParamKind::Object, path),
@@ -632,6 +730,28 @@ fn validate_primitive(
             expected,
             got,
             preview: None,
+        },
+    ))
+}
+
+/// Each member is tried in declaration order, exactly as it would be as a
+/// standalone `Primitive` param, so string coercions behave the same way.
+fn validate_union(
+    kinds: &'static [ParamKind],
+    value: Value,
+    path: &mut JsonPath,
+) -> Result<Value, ToolInputError> {
+    for kind in kinds {
+        if let Ok(value) = validate_primitive(*kind, value.clone(), path) {
+            return Ok(value);
+        }
+    }
+    let got = ParamKind::of(&value);
+    Err(ToolInputError::at(
+        path,
+        ToolInputErrorKind::TypeMismatchUnion {
+            expected: kinds,
+            got,
         },
     ))
 }
@@ -694,11 +814,31 @@ fn validate_array(
 fn schema_type_name(schema: &ParamSchema) -> &'static str {
     match schema {
         ParamSchema::Primitive { kind, .. } => kind.as_str(),
+        ParamSchema::Union { kinds, .. } => intern_union_name(kinds),
         ParamSchema::Enum { .. } => "string (enum)",
         ParamSchema::Array { .. } => "array",
         ParamSchema::Object { .. } | ParamSchema::OpenObject { .. } => "object",
         ParamSchema::Any { .. } => "any",
     }
+}
+
+/// A union's wire name is built from its kinds, but a missing-parameter error
+/// carries a `&'static str`. Each distinct name is leaked exactly once.
+fn intern_union_name(kinds: &'static [ParamKind]) -> &'static str {
+    static NAMES: LazyLock<Mutex<HashSet<&'static str>>> =
+        LazyLock::new(|| Mutex::new(HashSet::new()));
+    let joined: String = kinds
+        .iter()
+        .map(|k| k.as_str())
+        .collect::<Vec<_>>()
+        .join(" or ");
+    let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = names.get(joined.as_str()) {
+        return existing;
+    }
+    let leaked: &'static str = Box::leak(joined.into_boxed_str());
+    names.insert(leaked);
+    leaked
 }
 
 fn validate_object(
@@ -1786,6 +1926,87 @@ mod tests {
     fn sanitize_leaves_unrecognized_untouched(input: Value) {
         let result = sanitize_tool_input_schema(input.clone());
         assert_eq!(result, input);
+    }
+
+    #[test]
+    fn union_type_round_trips_to_the_wire() {
+        let schema = try_from_json(&json!({
+            "type": "object",
+            "properties": {
+                "thinking": {
+                    "type": ["string", "integer"],
+                    "description": "effort word or token budget",
+                },
+            },
+        }))
+        .unwrap();
+        assert_eq!(
+            to_json_schema(schema),
+            json!({
+                "type": "object",
+                "properties": {
+                    "thinking": {
+                        "type": ["string", "integer"],
+                        "description": "effort word or token budget",
+                    },
+                },
+                "additionalProperties": false,
+            })
+        );
+    }
+
+    #[test]
+    fn union_type_validates_member_by_member() {
+        let schema = try_from_json(&json!({ "type": ["string", "integer"] })).unwrap();
+        for input in [json!("high"), json!(4096), json!("4096")] {
+            assert_eq!(validate(schema, input.clone()).unwrap(), input);
+        }
+        let err = validate(schema, json!({ "level": "high" })).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "invalid tool input: expected string or integer, got object"
+        );
+    }
+
+    #[test]
+    fn union_type_coerces_like_its_member_primitive() {
+        let schema = try_from_json(&json!({ "type": ["integer", "boolean"] })).unwrap();
+        assert_eq!(validate(schema, json!("4096")).unwrap(), json!(4096));
+        assert_eq!(validate(schema, json!("true")).unwrap(), json!(true));
+    }
+
+    #[test]
+    fn union_type_with_container_members_stays_any() {
+        let schema = try_from_json(&json!({ "type": ["array", "null"] })).unwrap();
+        assert!(matches!(schema, ParamSchema::Any { .. }));
+    }
+
+    #[test_case(r#"{"type": "strng"}"#, "unknown type 'strng'" ; "unknown_single_name")]
+    #[test_case(r#"{"type": 42}"#, "type must be a string or an array of strings" ; "not_a_name")]
+    #[test_case(r#"{"type": []}"#, "type array must not be empty" ; "empty_array")]
+    #[test_case(r#"{"type": ["string", 42]}"#, "type array members must be strings" ; "non_string_member")]
+    #[test_case(r#"{"type": ["string", "foobar"]}"#, "unknown type 'foobar'" ; "unknown_member")]
+    fn malformed_types_are_refused(schema_json: &str, message: &str) {
+        let schema: Value = serde_json::from_str(schema_json).unwrap();
+        let err = try_from_json(&schema).unwrap_err();
+        assert!(err.contains(message), "got: {err}");
+    }
+
+    #[test]
+    fn malformed_property_type_names_the_property() {
+        let err = try_from_json(&json!({
+            "type": "object",
+            "properties": { "thinking": { "type": "strng" } },
+        }))
+        .unwrap_err();
+        assert_eq!(err, "property 'thinking': unknown type 'strng'");
+    }
+
+    #[test]
+    fn null_is_a_representable_type() {
+        let schema = try_from_json(&json!({ "type": "null" })).unwrap();
+        assert_eq!(to_json_schema(schema), json!({ "type": "null" }));
+        assert!(validate(schema, json!(null)).is_ok());
     }
 
     #[test]

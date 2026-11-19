@@ -214,7 +214,7 @@ Launch an autonomous subagent to perform tasks independently. Best combined with
 | `output_schema` | object | no | JSON Schema the subagent's final result must match, e.g. { "type": "object", "properties": { "summary": { "type": "string" } }, "required": [ "summary" ] }. Nested schemas must be objects, never bare type strings. When set, the result is returned as a validated JSON string. |
 | `prompt` | string | yes | Detailed task prompt for the agent |
 | `subagent_type` | string | no | Subagent type: "research" (read-only, default) or "general" (can modify files) |
-| `thinking` | any | no | Thinking: off\|adaptive\|minimal\|low\|medium\|high\|xhigh\|max\|int budget. Omit to inherit parent; capped at parent. |
+| `thinking` | string or integer | no | Thinking: off\|adaptive\|minimal\|low\|medium\|high\|xhigh\|max\|int budget. Omit to inherit parent; capped at parent. |
 
 ### `task_stop` {#task_stop}
 

@@ -100,7 +100,10 @@ fn cell_text(desc: &str) -> String {
         .replace('\n', "<br>")
 }
 
-fn extract_params(schema: &Value) -> Vec<Param> {
+/// One row per property. Every bundled tool declares a wire type for each
+/// parameter, so a property without one fails the build instead of
+/// rendering as `any`.
+fn extract_params(schema: &Value, tool: &str) -> Vec<Param> {
     let properties = match schema.get("properties").and_then(|p| p.as_object()) {
         Some(p) => p,
         None => return Vec::new(),
@@ -113,7 +116,21 @@ fn extract_params(schema: &Value) -> Vec<Param> {
 
     let mut params = Vec::new();
     for (name, prop) in properties {
-        let raw_type = prop.get("type").and_then(|t| t.as_str()).unwrap_or("any");
+        let raw_type = match prop.get("type") {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Array(arr)) => arr
+                .iter()
+                .filter_map(|v| v.as_str())
+                .collect::<Vec<_>>()
+                .join(" or "),
+            _ => String::new(),
+        };
+        if raw_type.is_empty() {
+            panic!(
+                "tools docs: param '{name}' of '{tool}' has no wire type; \
+                 bundled tools must declare a type or a primitive union"
+            );
+        }
         let raw_desc = prop
             .get("description")
             .and_then(|d| d.as_str())
@@ -122,7 +139,7 @@ fn extract_params(schema: &Value) -> Vec<Param> {
         let (default, description) = extract_default(raw_desc);
         params.push(Param {
             name: name.clone(),
-            ty: raw_type.to_string(),
+            ty: raw_type,
             required: is_required,
             default,
             description,
@@ -185,7 +202,7 @@ fn write_tool_entry(
         .and_then(|d| d.as_str())
         .unwrap_or("");
     let schema = def.get("input_schema").cloned().unwrap_or(Value::Null);
-    let params = extract_params(&schema);
+    let params = extract_params(&schema, name);
     let summary = first_paragraph(description);
 
     writeln!(out).unwrap();
@@ -448,6 +465,24 @@ mod tests {
     fn cell_text_escapes_angles_keeps_br_and_pipes() {
         let got = cell_text("the <id> of '(task <id>)'\nnext | row");
         assert_eq!(got, r"the &lt;id&gt; of '(task &lt;id&gt;)'<br>next \| row");
+    }
+
+    #[test]
+    fn extract_params_joins_union_members() {
+        let params = extract_params(
+            &serde_json::json!({"type": "object", "properties": {"t": {"type": ["string", "integer"]}}}),
+            "probe",
+        );
+        assert_eq!(params[0].ty, "string or integer");
+    }
+
+    #[test]
+    #[should_panic(expected = "must declare a type")]
+    fn extract_params_refuses_an_untyped_param() {
+        extract_params(
+            &serde_json::json!({"type": "object", "properties": {"x": {"description": "d"}}}),
+            "probe",
+        );
     }
 
     #[test]

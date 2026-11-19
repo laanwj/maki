@@ -462,7 +462,10 @@ const FULL_MODEL_SPEC: &str = "aperture/ollama/glm-5.2";
 fn thinking_forwards_to_session(thinking: Option<Value>) {
     let (reg, _host) = load_task_host();
     let entry = reg.get(TASK_TOOL).expect("task tool missing");
-    assert!(entry.tool.schema()["properties"]["thinking"].is_object());
+    assert_eq!(
+        entry.tool.schema()["properties"]["thinking"]["type"],
+        json!(["string", "integer"])
+    );
     let mut input = task_input(SCENARIO_PLAIN, None);
     if let Some(thinking) = &thinking {
         input["thinking"] = thinking.clone();

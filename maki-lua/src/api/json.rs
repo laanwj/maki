@@ -4,7 +4,7 @@ use mlua::{
 };
 
 use super::util::convert::{Luanil, TableExt, json_to_lua_with, lua_to_json};
-use super::util::pair::{Pair, pair, try_pair};
+use super::util::pair::{Pair, err_pair, pair, try_pair};
 
 pub(crate) const VALIDATOR_DOCS: crate::docs::ModuleDoc = crate::docs::ModuleDoc {
     name: "maki.json.SchemaValidator",
@@ -124,8 +124,9 @@ fn decode(lua: &Lua, str: LuaString, opts: Option<Table>) -> LuaResult<Pair<Valu
 }
 
 /// Compile a JSON Schema into a reusable validator object. Supports
-/// draft-07, 2019-09, and 2020-12. Schema errors show up right away so
-/// you catch mistakes before doing any real work.
+/// draft-07, 2019-09, and 2020-12. Schema errors show up right away and
+/// name the offending location, so you catch mistakes before doing any
+/// real work.
 ///
 /// @param schema table JSON Schema as a Lua table.
 /// @return (maki.json.SchemaValidator?, string?) Validator, or nil plus an error.
@@ -140,7 +141,17 @@ fn decode(lua: &Lua, str: LuaString, opts: Option<Table>) -> LuaResult<Pair<Valu
 #[lua_fn]
 fn schema_validator(lua: &Lua, schema: Value) -> LuaResult<Pair<AnyUserData>> {
     let schema_json = try_pair!(lua_to_json(lua, &schema));
-    let validator = try_pair!(jsonschema::validator_for(&schema_json));
+    let validator = match jsonschema::validator_for(&schema_json) {
+        Ok(validator) => validator,
+        Err(e) => {
+            let path = e.instance_path();
+            return Ok(err_pair(if path.is_empty() {
+                e.to_string()
+            } else {
+                format!("at {path}: {e}")
+            }));
+        }
+    };
     Ok((
         Some(lua.create_userdata(LuaSchemaValidator { validator })?),
         None,
@@ -371,5 +382,29 @@ mod tests {
             .eval()
             .unwrap();
         assert!(is_sentinel);
+    }
+
+    #[test_case(
+        r#"{
+            type = "object",
+            properties = { result = "object" },
+        }"#,
+        r#"at /properties/result: "object" is not of types "boolean", "object""#;
+        "nested_subschema"
+    )]
+    #[test_case("42", r#"42 is not of types "boolean", "object""# ; "root_value")]
+    fn schema_validator_error_names_the_offending_location(schema: &str, expected: &str) {
+        let lua = lua_with_json();
+        let (is_nil, err): (bool, String) = lua
+            .load(format!(
+                r#"
+                local v, err = json.schema_validator({schema})
+                return v == nil, err
+                "#
+            ))
+            .eval()
+            .unwrap();
+        assert!(is_nil);
+        assert_eq!(err, expected);
     }
 }

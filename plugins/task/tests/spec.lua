@@ -41,6 +41,19 @@ case("schema_validator_rejects_bad_schema", function()
   assert(err ~= nil, "bad schema must return an error")
 end)
 
+case("schema_validator_compile_error_names_the_location", function()
+  local validator, err = maki.json.schema_validator({
+    type = "object",
+    properties = { result = "object" },
+  })
+  eq(validator, nil, "bad schema must not compile")
+  eq(
+    err,
+    [[at /properties/result: "object" is not of types "boolean", "object"]],
+    "compile error must name the offending location"
+  )
+end)
+
 local function ids(rows)
   local out = {}
   for _, row in ipairs(rows) do

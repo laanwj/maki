@@ -4086,8 +4086,9 @@ maki.json.schema_validator({schema})
 ```
 
 Compile a JSON Schema into a reusable validator object. Supports
-draft-07, 2019-09, and 2020-12. Schema errors show up right away so
-you catch mistakes before doing any real work.
+draft-07, 2019-09, and 2020-12. Schema errors show up right away and
+name the offending location, so you catch mistakes before doing any
+real work.
 
 **Parameters:**
 

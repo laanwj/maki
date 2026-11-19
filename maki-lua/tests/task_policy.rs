@@ -586,6 +586,27 @@ fn bad_input_errors_before_any_session(extra: Value, expected_prefix: &str) {
     assert_eq!(snap["prompt_count"], json!(0));
 }
 
+#[test]
+fn output_schema_compile_error_names_the_offending_location() {
+    let (reg, _host) = load_task_host();
+    let mut input = task_input(SCENARIO_PLAIN, None);
+    input["output_schema"] = json!({
+        "type": "object",
+        "properties": { "result": "object" },
+    });
+    let err = exec_tool(&reg, TASK_TOOL, input).unwrap_err();
+    assert_eq!(
+        err,
+        format!(
+            concat!(
+                r#"{}: at /properties/result: "#,
+                r#""object" is not of types "boolean", "object""#,
+            ),
+            SCHEMA_COMPILE_ERROR,
+        )
+    );
+}
+
 fn typeless_answer_schema() -> Value {
     let mut schema = answer_schema();
     schema.as_object_mut().unwrap().remove("type");

@@ -87,7 +87,7 @@ local schema = {
     },
     output_schema = {
       type = "object",
-      description = "JSON Schema (object) the subagent's final result must match. When set, the result is returned as a validated JSON string.",
+      description = 'JSON Schema the subagent\'s final result must match, e.g. { "type": "object", "properties": { "summary": { "type": "string" } }, "required": [ "summary" ] }. Nested schemas must be objects, never bare type strings. When set, the result is returned as a validated JSON string.',
     },
   },
 }

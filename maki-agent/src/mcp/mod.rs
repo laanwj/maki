@@ -1815,6 +1815,62 @@ pub mod test_support {
         session_with_named_transport(super::EXECUTOR_SERVER_NAME, tools, transport)
     }
 
+    pub type RoutedCallFn = Arc<
+        dyn Fn(
+                &str,
+                &Value,
+                super::transport::RoutedToolCall,
+            ) -> BoxFuture<'static, Result<ToolReply, McpError>>
+            + Send
+            + Sync,
+    >;
+
+    pub fn executor_session_with_stream(
+        tools: &[(&str, &str)],
+        on_call: RoutedCallFn,
+    ) -> McpSession {
+        struct StreamTransport {
+            on_call: RoutedCallFn,
+        }
+        impl McpTransport for StreamTransport {
+            fn call_tool<'a>(
+                &'a self,
+                _name: &'a str,
+                _args: &'a Value,
+            ) -> BoxFuture<'a, Result<ToolReply, McpError>> {
+                Box::pin(async { Ok(ToolReply::default()) })
+            }
+            fn call_tool_with_route<'a>(
+                &'a self,
+                name: &'a str,
+                args: &'a Value,
+                route: super::transport::RoutedToolCall,
+            ) -> BoxFuture<'a, Result<ToolReply, McpError>> {
+                (self.on_call)(name, args, route)
+            }
+            fn get_prompt<'a>(
+                &'a self,
+                _name: &'a str,
+                _arguments: &'a HashMap<String, String>,
+            ) -> BoxFuture<'a, Result<Vec<PromptMessage>, McpError>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn list_resources(&self) -> BoxFuture<'_, Result<Vec<Resource>, McpError>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn read_resource<'a>(
+                &'a self,
+                _uri: &'a str,
+            ) -> BoxFuture<'a, Result<Vec<ResourceContents>, McpError>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn shutdown<'a>(&'a self) -> BoxFuture<'a, ()> {
+                Box::pin(async {})
+            }
+        }
+        executor_session_with_transport(tools, Arc::new(StreamTransport { on_call }))
+    }
+
     pub fn stub_executor_session(tools: &[(&str, &str)]) -> McpSession {
         session_with_named_transport(super::EXECUTOR_SERVER_NAME, tools, Arc::new(StubTransport))
     }

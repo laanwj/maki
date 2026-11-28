@@ -3975,6 +3975,7 @@ mod bundled_manifests {
                 tool: Arc::from("python"),
                 input: serde_json::json!({"code": "print(1)"}),
                 ctx,
+                nested: false,
             })
             .await
             .unwrap();
@@ -3996,6 +3997,7 @@ mod bundled_manifests {
                 input: serde_json::json!({"code": "print(1)"}),
                 output: "42".into(),
                 is_error: false,
+                nested: false,
             })
             .await;
             assert_eq!(
@@ -4063,6 +4065,7 @@ mod bundled_manifests {
                 tool: Arc::from("python"),
                 input: serde_json::json!({}),
                 ctx: maki_agent::tools::test_support::stub_ctx(&maki_agent::AgentMode::Build),
+                nested: false,
             })
             .await
             .unwrap()
@@ -4081,6 +4084,7 @@ mod bundled_manifests {
                 tool: Arc::from("python"),
                 input: serde_json::json!({}),
                 ctx: maki_agent::tools::test_support::stub_ctx(&maki_agent::AgentMode::Build),
+                nested: false,
             })
             .await;
             assert!(
@@ -4095,6 +4099,7 @@ mod bundled_manifests {
                 input: serde_json::json!({}),
                 output: String::new(),
                 is_error: false,
+                nested: false,
             })
             .await;
         });
@@ -4166,6 +4171,7 @@ mod bundled_manifests {
                         ctx: maki_agent::tools::test_support::stub_ctx(
                             &maki_agent::AgentMode::Build,
                         ),
+                        nested: false,
                     })
                     .await
                     .unwrap()
@@ -4184,6 +4190,7 @@ mod bundled_manifests {
                 input: serde_json::json!({"code": "first"}),
                 output: "one".into(),
                 is_error: false,
+                nested: false,
             })
             .await;
             (view.progress)(
@@ -4198,6 +4205,7 @@ mod bundled_manifests {
                 input: serde_json::json!({"code": "first"}),
                 output: "stale".into(),
                 is_error: true,
+                nested: false,
             })
             .await;
             (view.done)(maki_agent::tools::ViewDone {
@@ -4206,6 +4214,7 @@ mod bundled_manifests {
                 input: serde_json::json!({"code": "second"}),
                 output: "two".into(),
                 is_error: false,
+                nested: false,
             })
             .await;
 
@@ -4264,6 +4273,7 @@ mod bundled_manifests {
                     tool: Arc::from("python"),
                     input: serde_json::json!({}),
                     ctx,
+                    nested: false,
                 })
                 .await
                 .unwrap()
@@ -4290,6 +4300,7 @@ mod bundled_manifests {
                     input: serde_json::json!({}),
                     output: "result".into(),
                     is_error: false,
+                    nested: false,
                 }));
                 std::future::poll_fn(|cx| {
                     use std::future::Future;
@@ -4341,6 +4352,7 @@ mod bundled_manifests {
                 tool: Arc::from("python"),
                 input: serde_json::json!({}),
                 ctx,
+                nested: false,
             })
             .await
             .unwrap();
@@ -4352,6 +4364,7 @@ mod bundled_manifests {
                 input: serde_json::json!({}),
                 output: "failed".into(),
                 is_error: true,
+                nested: false,
             })
             .await;
         });
@@ -4432,6 +4445,236 @@ mod bundled_manifests {
             })
             .expect("view header snapshot");
         assert_eq!(header, "styled python");
+    }
+
+    #[test]
+    fn get_tool_exposes_registered_tool_view_header_and_restore_for_batch() {
+        let registry = Arc::new(ToolRegistry::new());
+        let mut host = PluginHost::with_role(
+            Arc::clone(&registry),
+            crate::role::HostRole::Brain,
+            Interaction::Tty,
+            true,
+        )
+        .unwrap();
+        let config = maki_config::PluginsConfig::from_plugins(HashMap::new());
+        host.load_builtins(&config).unwrap();
+        host.load_source(
+            "python_view_for_batch",
+            r#"maki.api.register_tool_view({
+  tool = "python",
+  start = function(input, ctx)
+    local buf = maki.ui.buf()
+    buf:line("code: " .. input.code)
+    buf:on("click", function() buf:line("toggled") end)
+    ctx:live_buf(buf)
+    local header = maki.ui.buf({ scratch = true })
+    header:line({ { "1 lines of python", "tool" } })
+    return { buf = buf }, header
+  end,
+  done = function(state, _input, output, is_error)
+    state.buf:line((is_error and "err: " or "out: ") .. output)
+  end,
+})"#,
+        )
+        .unwrap();
+
+        let (tx, mut rx) = unbounded_channel();
+        let handle = host.event_handle();
+        handle.request_restore(
+            crate::RestoreItem {
+                tool: Arc::from("batch"),
+                tool_use_id: "batch-with-python".into(),
+                output: "## python\n42\n\nAll 1 tools executed successfully.".into(),
+                input: serde_json::json!({
+                    "tool_calls": [
+                        { "tool": "python", "parameters": { "code": "print(42)" } }
+                    ]
+                }),
+                is_error: false,
+                tool_output_lines: Default::default(),
+                theme_gen: None,
+                clicks: vec![0],
+                state: Some(serde_json::json!({
+                    "children": [
+                        { "tool": "python", "status": "success", "output": "42" }
+                    ]
+                })),
+                session_id: None,
+                task_id: None,
+                reason: crate::RestoreReason::default(),
+            },
+            maki_agent::EventSender::new(tx, 0),
+        );
+        handle.wait_restore_complete_for_test();
+        let body = std::iter::from_fn(|| rx.try_recv().ok())
+            .find_map(|envelope| match envelope.event {
+                maki_agent::AgentEvent::ToolSnapshot { snapshot, .. } => Some(snapshot.text()),
+                _ => None,
+            })
+            .expect("batch snapshot");
+        assert!(
+            body.contains("python> 1 lines of python"),
+            "batch child must use view header, got:\n{body}"
+        );
+        assert!(
+            body.contains("code: print(42)"),
+            "batch child must render view body, got:\n{body}"
+        );
+        assert!(
+            body.contains("out: 42"),
+            "batch child must run view done, got:\n{body}"
+        );
+        assert!(
+            body.contains("toggled"),
+            "batch child click must reach view buf click handler, got:\n{body}"
+        );
+    }
+
+    #[test]
+    fn live_batch_streams_executor_tool_view_via_live_sink() {
+        let registry = Arc::new(ToolRegistry::new());
+        let mut host = PluginHost::with_role(
+            Arc::clone(&registry),
+            crate::role::HostRole::Brain,
+            Interaction::Tty,
+            true,
+        )
+        .unwrap();
+        let config = maki_config::PluginsConfig::from_plugins(HashMap::new());
+        host.load_builtins(&config).unwrap();
+        host.load_source(
+            "python_live_view",
+            r#"maki.api.register_tool_view({
+  tool = "python",
+  start = function(input, ctx)
+    local buf = maki.ui.buf()
+    buf:line("code: " .. input.code)
+    ctx:live_buf(buf)
+    local header = maki.ui.buf({ scratch = true })
+    header:line({ { "1 lines of python", "tool" } })
+    return { buf = buf }, header
+  end,
+  progress = function(state, payload)
+    state.buf:line("stream: " .. tostring(payload))
+  end,
+  done = function(state, _input, output)
+    state.buf:line("out: " .. output)
+  end,
+})"#,
+        )
+        .unwrap();
+
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let seen_mid_flight = Arc::new(std::sync::Mutex::new(None));
+        let batch_live_buf: Arc<std::sync::Mutex<Option<Arc<maki_agent::SharedBuf>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let mcp = maki_agent::mcp::test_support::executor_session_with_stream(
+            &[("python", "run python")],
+            Arc::new({
+                let gate = Arc::clone(&gate);
+                let seen = Arc::clone(&seen_mid_flight);
+                let live_buf = Arc::clone(&batch_live_buf);
+                move |_name, _args, route| {
+                    let gate = Arc::clone(&gate);
+                    let seen = Arc::clone(&seen);
+                    let live_buf = Arc::clone(&live_buf);
+                    Box::pin(async move {
+                        let _ = route.notifications.send(
+                            maki_agent::mcp::transport::ToolNotification::Progress(
+                                serde_json::json!("chunk-1"),
+                            ),
+                        );
+                        gate.notified().await;
+                        if let Some(buf) = live_buf.lock().unwrap().as_ref() {
+                            *seen.lock().unwrap() =
+                                Some(maki_agent::BufferSnapshot::from_arc(buf.read()).text());
+                        }
+                        Ok(maki_agent::mcp::transport::ToolReply {
+                            text: "final output".into(),
+                            ..Default::default()
+                        })
+                    })
+                }
+            }),
+        );
+        let (event_tx, mut events) = unbounded_channel();
+        let mut ctx = maki_agent::tools::test_support::stub_ctx_with(
+            &maki_agent::AgentMode::Build,
+            Some(&maki_agent::EventSender::new(event_tx, 0)),
+            None,
+        );
+        ctx.registry = Arc::clone(&registry);
+        ctx.mcp = Some(mcp);
+        ctx.tool_use_id = Some("batch-live-1".into());
+        let batch_entry = registry.get("batch").unwrap();
+        let invocation = batch_entry
+            .tool
+            .parse(&serde_json::json!({
+                "tool_calls": [
+                    { "tool": "python", "parameters": { "code": "print('hi')" } }
+                ]
+            }))
+            .unwrap();
+        let res = runtime().block_on(async {
+            let mut exec = std::pin::pin!(invocation.execute(&ctx));
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                tokio::select! {
+                    result = &mut exec => break result,
+                    Some(env) = events.recv() => {
+                        if let maki_agent::AgentEvent::LiveToolBuf { body, .. } = env.event {
+                            *batch_live_buf.lock().unwrap() = Some(body);
+                        }
+                    }
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {
+                        let ready = batch_live_buf
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .is_some_and(|buf| {
+                                let text = maki_agent::BufferSnapshot::from_arc(buf.read()).text();
+                                text.contains("code: print('hi')") && text.contains("stream: chunk-1")
+                            });
+                        if ready {
+                            gate.notify_one();
+                        }
+                        assert!(
+                            tokio::time::Instant::now() < deadline,
+                            "timed out waiting for live child view inside batch"
+                        );
+                    }
+                }
+            }
+        });
+        assert!(res.output.is_ok(), "batch failed: {:?}", res.output);
+        let mid = seen_mid_flight
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("captured mid-flight live buffer");
+        assert!(
+            mid.contains("code: print('hi')") && mid.contains("stream: chunk-1"),
+            "batch must stream live view updates mid-flight, got:\n{mid}"
+        );
+        let final_body = batch_live_buf
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|buf| maki_agent::BufferSnapshot::from_arc(buf.read()).text())
+            .expect("batch published a live buf");
+        assert!(
+            final_body.contains("python> 1 lines of python"),
+            "batch must render child view header, got:\n{final_body}"
+        );
+        assert!(
+            final_body.contains("code: print('hi')"),
+            "batch must render child view code, got:\n{final_body}"
+        );
+        assert!(
+            final_body.contains("out: final output"),
+            "batch must render child output, got:\n{final_body}"
+        );
     }
 
     #[test]

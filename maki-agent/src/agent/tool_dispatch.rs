@@ -916,11 +916,12 @@ async fn run_native_tool(
 ) -> Ran {
     let tool_id: Arc<str> = Arc::from(entry.tool.name());
     let started = Instant::now();
+    let wants_view = origin.is_model() || ctx.live_sink.is_some();
     let view = ctx
         .registry
         .tool_view(&tool_id)
-        .filter(|_| origin.is_model() && !entry.tool.has_own_display());
-    let completion = ViewCompletion::new(view.clone(), &id, input);
+        .filter(|_| wants_view && !entry.tool.has_own_display());
+    let completion = ViewCompletion::new(view.clone(), &id, input, !origin.is_model());
 
     let done_error = |msg: String| -> Ran {
         ToolDoneEvent {
@@ -966,6 +967,7 @@ async fn run_native_tool(
             tool: Arc::clone(&tool_id),
             input: input.clone(),
             ctx: ctx.clone(),
+            nested: !origin.is_model(),
         })
         .await
         {
@@ -998,6 +1000,8 @@ async fn run_native_tool(
                 body,
             });
         }
+    } else if let (Some(sink), Some(body)) = (&ctx.live_sink, view_body) {
+        let _ = sink.send(ToolLive::Buf(body));
     }
 
     invocation.start(ctx).await;
@@ -1395,16 +1399,18 @@ struct ViewCompletion {
     instance: ViewInstance,
     call_id: Arc<str>,
     input: Value,
+    nested: bool,
     finished: bool,
 }
 
 impl ViewCompletion {
-    fn new(view: Option<ViewHook>, id: &str, input: &Value) -> Self {
+    fn new(view: Option<ViewHook>, id: &str, input: &Value, nested: bool) -> Self {
         Self {
             view,
             instance: ViewInstance::new(),
             call_id: Arc::from(id),
             input: input.clone(),
+            nested,
             finished: false,
         }
     }
@@ -1420,6 +1426,7 @@ impl ViewCompletion {
             input: self.input.clone(),
             output,
             is_error,
+            nested: self.nested,
         })
         .await;
     }
@@ -1439,6 +1446,7 @@ impl Drop for ViewCompletion {
             input: self.input.clone(),
             output: String::new(),
             is_error: true,
+            nested: self.nested,
         });
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(callback);
@@ -1460,8 +1468,9 @@ async fn execute_mcp_tool(
     hook: Option<&Hook<'_>>,
 ) -> ToolDoneEvent {
     let routed = RoutedView::mcp(&tool);
-    let view = ctx.registry.tool_view(&tool).filter(|_| origin.is_model());
-    let completion = ViewCompletion::new(view.clone(), id, input);
+    let wants_view = origin.is_model() || ctx.live_sink.is_some();
+    let view = ctx.registry.tool_view(&tool).filter(|_| wants_view);
+    let completion = ViewCompletion::new(view.clone(), id, input, !origin.is_model());
     if let Some(view) = &view {
         let outcome = (view.start)(ViewStart {
             instance: completion.instance,
@@ -1469,6 +1478,7 @@ async fn execute_mcp_tool(
             tool: Arc::clone(&tool),
             input: input.clone(),
             ctx: ctx.clone(),
+            nested: !origin.is_model(),
         })
         .await;
         let (summary, render_header, body) = match outcome {
@@ -1479,22 +1489,26 @@ async fn execute_mcp_tool(
             ),
             None => (tool.to_string(), None, None),
         };
-        let start = ToolStartEvent {
-            id: id.to_owned(),
-            tool: Arc::clone(&tool),
-            summary,
-            render_header,
-            annotation: None,
-            input: None,
-            raw_input: Some(input.clone()),
-            output: None,
-        };
-        let _ = ctx.event_tx.send(AgentEvent::ToolStart(Box::new(start)));
-        if let Some(body) = body {
-            let _ = ctx.event_tx.send(AgentEvent::LiveToolBuf {
+        if origin.is_model() {
+            let start = ToolStartEvent {
                 id: id.to_owned(),
-                body,
-            });
+                tool: Arc::clone(&tool),
+                summary,
+                render_header,
+                annotation: None,
+                input: None,
+                raw_input: Some(input.clone()),
+                output: None,
+            };
+            let _ = ctx.event_tx.send(AgentEvent::ToolStart(Box::new(start)));
+            if let Some(body) = body {
+                let _ = ctx.event_tx.send(AgentEvent::LiveToolBuf {
+                    id: id.to_owned(),
+                    body,
+                });
+            }
+        } else if let (Some(sink), Some(body)) = (&ctx.live_sink, body) {
+            let _ = sink.send(ToolLive::Buf(body));
         }
     } else {
         emit_raw_start(ctx, origin, id, &tool, routed.summary.clone(), input);
@@ -1533,24 +1547,29 @@ async fn execute_mcp_tool(
         let pump_events = ctx.event_tx.clone();
         let pump_view = view.clone();
         let pump_instance = completion.instance;
+        let pump_is_model = origin.is_model();
         let mut pump = AbortOnDropHandle::new(tokio::spawn(async move {
             while let Some(notification) = notification_rx.recv().await {
                 match notification {
                     ToolNotification::Output(content) => {
-                        pump_events.try_send(AgentEvent::ToolOutput {
-                            id: pump_id.to_string(),
-                            content,
-                        });
+                        if pump_is_model {
+                            pump_events.try_send(AgentEvent::ToolOutput {
+                                id: pump_id.to_string(),
+                                content,
+                            });
+                        }
                     }
                     ToolNotification::Progress(payload) => {
                         let Some(view) = &pump_view else {
                             continue;
                         };
                         (view.progress)(pump_instance, Arc::clone(&pump_id), payload.clone()).await;
-                        pump_events.try_send(AgentEvent::ToolProgress {
-                            id: pump_id.to_string(),
-                            payload,
-                        });
+                        if pump_is_model {
+                            pump_events.try_send(AgentEvent::ToolProgress {
+                                id: pump_id.to_string(),
+                                payload,
+                            });
+                        }
                     }
                 }
             }
@@ -3611,6 +3630,84 @@ mod tests {
                 format!("progress:{TEST_ID}:{payload}"),
                 "done:result:false".to_owned(),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn nested_mcp_call_with_live_sink_runs_view_and_emits_no_model_events() {
+        let payload = json!({"line": "hello"});
+        let notifications = vec![
+            ToolNotification::Output("raw".into()),
+            ToolNotification::Progress(payload.clone()),
+        ];
+        let mcp = replying_executor(
+            Ok(ToolReply {
+                text: "result".into(),
+                ..Default::default()
+            }),
+            notifications,
+            PROBE_QUALIFIED,
+        );
+        let (tx, mut events) = unbounded_channel();
+        let event_tx = EventSender::new(tx, 0);
+        let (sink_tx, mut sink_rx) = unbounded_channel();
+        let mut ctx = stub_ctx_with(&AgentMode::Build, Some(&event_tx), None);
+        ctx.mcp = Some(mcp);
+        ctx.live_sink = Some(sink_tx);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        register_view(
+            &ctx.registry,
+            PROBE_QUALIFIED,
+            recording_view(Arc::clone(&calls)),
+        );
+
+        let done = dispatch_nested(&ctx, PROBE_WIRE, &json!({"code": "print(1)"})).await;
+
+        assert!(!done.is_error, "{}", done.output.as_text());
+        let events: Vec<Envelope> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        assert!(
+            events.is_empty(),
+            "nested call must not emit top-level UI events, got: {events:?}"
+        );
+        let live: Vec<ToolLive> = std::iter::from_fn(|| sink_rx.try_recv().ok()).collect();
+        assert!(
+            matches!(live.as_slice(), [ToolLive::Buf(body)] if body.read()[0].spans[0].text == "preview"),
+            "nested call must publish view body through live_sink"
+        );
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            [
+                "start:\"print(1)\"".to_owned(),
+                format!("progress:{TEST_ID}:{payload}"),
+                "done:result:false".to_owned(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn nested_mcp_call_without_live_sink_skips_view() {
+        let mcp = replying_executor(
+            Ok(ToolReply {
+                text: "result".into(),
+                ..Default::default()
+            }),
+            Vec::new(),
+            PROBE_QUALIFIED,
+        );
+        let ctx = mcp_ctx(&mcp);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        register_view(
+            &ctx.registry,
+            PROBE_QUALIFIED,
+            recording_view(Arc::clone(&calls)),
+        );
+
+        let done = dispatch_nested(&ctx, PROBE_WIRE, &json!({"code": "print(1)"})).await;
+
+        assert!(!done.is_error, "{}", done.output.as_text());
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "nested call with no live_sink should not run view hooks"
         );
     }
 

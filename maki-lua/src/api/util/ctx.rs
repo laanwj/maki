@@ -8,7 +8,7 @@ use maki_agent::cancel::CancelToken;
 use maki_agent::tools::{
     Deadline, FileKey, MAIN_TASK_ID, ToolAudience, ToolContext, ToolLive, ToolOutputMode,
 };
-use maki_agent::{AgentEvent, AgentSeed, TaskLabel, ToolPart};
+use maki_agent::{AgentEvent, AgentSeed, SharedBuf, TaskLabel, ToolPart};
 use maki_config::{AgentConfig, ToolOutputLines};
 use maki_storage::id::{MakiId, SessionRef};
 use mlua::{
@@ -195,8 +195,19 @@ enum Caps {
     Restore {
         state: Option<serde_json::Value>,
         reason: RestoreReason,
-        allow_live_buf: bool,
+        live_buf: RestoreLiveBuf,
     },
+}
+
+#[derive(Clone)]
+enum RestoreLiveBuf {
+    Disabled,
+    /// Records onto the active task cell (top-level `restore_view`).
+    TaskRoot,
+    /// Captures into a local slot without touching the enclosing task's
+    /// `root_buf` or emitting live events (nested view replay, e.g. `batch`
+    /// calling `get_tool(name).header` / `.restore`).
+    Capture(Arc<Mutex<Option<Arc<SharedBuf>>>>),
 }
 
 /// What a restore run knows about the call it re-renders: the host fills it
@@ -248,7 +259,7 @@ impl LuaCtx {
             caps: Caps::Restore {
                 state: ctx.state,
                 reason: ctx.reason,
-                allow_live_buf: false,
+                live_buf: RestoreLiveBuf::Disabled,
             },
             cancel: CancelToken::none(),
             tool_output_lines: ctx.tool_output_lines,
@@ -272,10 +283,31 @@ impl LuaCtx {
 
     pub(crate) fn restore_view(ctx: RestoreCtx) -> Self {
         let mut this = Self::restore(ctx);
-        if let Caps::Restore { allow_live_buf, .. } = &mut this.caps {
-            *allow_live_buf = true;
+        if let Caps::Restore { live_buf, .. } = &mut this.caps {
+            *live_buf = RestoreLiveBuf::TaskRoot;
         }
         this
+    }
+
+    pub(crate) fn capture_view(ctx: RestoreCtx, slot: Arc<Mutex<Option<Arc<SharedBuf>>>>) -> Self {
+        let mut this = Self::restore(ctx);
+        if let Caps::Restore { live_buf, .. } = &mut this.caps {
+            *live_buf = RestoreLiveBuf::Capture(slot);
+        }
+        this
+    }
+
+    pub(crate) fn to_restore_ctx(&self) -> Option<RestoreCtx> {
+        let Caps::Restore { state, reason, .. } = &self.caps else {
+            return None;
+        };
+        Some(RestoreCtx {
+            tool_output_lines: self.tool_output_lines,
+            state: state.clone(),
+            session_id: self.session_id.clone(),
+            task_id: self.task_id.clone(),
+            reason: *reason,
+        })
     }
 
     fn config(&self) -> Option<&AgentConfig> {
@@ -426,16 +458,20 @@ impl UserData for LuaCtx {
         });
 
         methods.add_method("live_buf", |lua, this, buf: mlua::AnyUserData| {
-            if matches!(
-                this.caps,
+            match &this.caps {
                 Caps::Restore {
-                    allow_live_buf: false,
+                    live_buf: RestoreLiveBuf::Disabled,
                     ..
+                } => return Ok(this.cap_err_pair("live_buf")),
+                Caps::Restore {
+                    live_buf: RestoreLiveBuf::Capture(slot),
+                    ..
+                } => {
+                    let shared = buf.borrow::<BufHandle>().map(|h| Arc::clone(&h.buf))?;
+                    *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(shared);
                 }
-            ) {
-                return Ok(this.cap_err_pair("live_buf"));
+                _ => send_live_buf(lua, &buf)?,
             }
-            send_live_buf(lua, &buf)?;
             Ok((Some(true), None))
         });
 

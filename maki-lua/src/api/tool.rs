@@ -50,7 +50,7 @@ use crate::plugin_permissions::{
 };
 use crate::runtime::{
     HintContent, Lineage, LiveCtx, PendingView, PendingViews, PromptHintCallbacks,
-    PromptHintRegistration, PromptTarget, Request, ViewFns,
+    PromptHintRegistration, PromptTarget, Request, ToolViewStore, ViewFns,
 };
 
 const TOOL_NAME_MAX: usize = 64;
@@ -968,6 +968,7 @@ pub(crate) fn view_hook(
             call_id: start.call_id,
             input: start.input,
             ctx: Box::new(LuaCtx::start(&start.ctx)),
+            nested: start.nested,
             reply: reply_tx,
         });
         let fallback_tool = Arc::clone(&start_tool);
@@ -1007,6 +1008,7 @@ pub(crate) fn view_hook(
             input: done.input,
             output: done.output,
             is_error: done.is_error,
+            nested: done.nested,
             reply: reply_tx,
         });
         Box::pin(async move {
@@ -1481,8 +1483,13 @@ fn get_tool(lua: &Lua, name: String) -> LuaResult<LuaValue> {
             t.set("header", wrap_header(lua, name.clone(), f)?)?;
         }
         if let Some(f) = restore {
-            t.set("restore", wrap_restore(lua, name, f)?)?;
+            t.set("restore", wrap_restore(lua, name.clone(), f)?)?;
         }
+    }
+    if (!entry.tool.has_own_display() || crate::role::current(lua) == crate::role::HostRole::Brain)
+        && let Some((start, done)) = registered_view_fns(lua, &name)
+    {
+        attach_view_handles(lua, &t, name, start, done)?;
     }
     Ok(LuaValue::Table(t))
 }
@@ -1531,21 +1538,90 @@ pub(crate) fn audiences_to_lua(lua: &Lua, audience: ToolAudience) -> LuaResult<T
 }
 
 fn routed_tool_entry(lua: &Lua, name: String) -> LuaResult<LuaValue> {
-    let Some(view) = routed_view(&name, &Value::Null) else {
+    let view_fns = registered_view_fns(lua, &name);
+    let routed = routed_view(&name, &Value::Null);
+    if view_fns.is_none() && routed.is_none() {
         return Ok(LuaValue::Nil);
-    };
+    }
     let t = lua.create_table()?;
     t.set("name", name.as_str())?;
-    t.set("format", format_name(view.markdown))?;
-    let summary = {
-        let name = name.clone();
-        lua.create_function(move |lua, input: LuaValue| {
-            let input = lua_to_json(lua, &input)?;
-            Ok(routed_view(&name, &input).map(|view| view.summary))
-        })?
-    };
-    t.set("header", wrap_header(lua, name, summary)?)?;
+    t.set("format", format_name(routed.is_some_and(|v| v.markdown)))?;
+    if let Some((start, done)) = view_fns {
+        attach_view_handles(lua, &t, name, start, done)?;
+    } else {
+        let summary = {
+            let name = name.clone();
+            lua.create_function(move |lua, input: LuaValue| {
+                let input = lua_to_json(lua, &input)?;
+                Ok(routed_view(&name, &input).map(|view| view.summary))
+            })?
+        };
+        t.set("header", wrap_header(lua, name, summary)?)?;
+    }
     Ok(LuaValue::Table(t))
+}
+
+fn registered_view_fns(lua: &Lua, name: &str) -> Option<(Function, Option<Function>)> {
+    let store = lua.app_data_ref::<ToolViewStore>()?;
+    let fns = store.fns.get(name)?;
+    let start = lua.registry_value::<Function>(fns.start.as_ref()?).ok()?;
+    let done = fns
+        .done
+        .as_ref()
+        .and_then(|key| lua.registry_value::<Function>(key).ok());
+    Some((start, done))
+}
+
+fn attach_view_handles(
+    lua: &Lua,
+    t: &Table,
+    name: String,
+    start: Function,
+    done: Option<Function>,
+) -> LuaResult<()> {
+    let header_start = start.clone();
+    let header_fn = lua.create_async_function(move |lua, input: LuaValue| {
+        let start = header_start.clone();
+        async move {
+            let slot = Arc::new(Mutex::new(None));
+            let ctx = lua.create_userdata(LuaCtx::capture_view(RestoreCtx::default(), slot))?;
+            let returns = start.call_async::<MultiValue>((input, ctx)).await?;
+            Ok(returns.get(1).cloned().unwrap_or(LuaValue::Nil))
+        }
+    })?;
+    t.set("header", wrap_header(lua, name.clone(), header_fn)?)?;
+
+    let restore_fn = lua.create_async_function(move |lua, args: MultiValue| {
+        let start = start.clone();
+        let done = done.clone();
+        async move {
+            let input = args.front().cloned().unwrap_or(LuaValue::Nil);
+            let output = args.get(1).cloned().unwrap_or(LuaValue::Nil);
+            let is_error = args.get(2).cloned().unwrap_or(LuaValue::Boolean(false));
+            let rctx = parse_restore_ctx(&lua, args.get(3));
+            let slot = Arc::new(Mutex::new(None));
+            let ctx = lua.create_userdata(LuaCtx::capture_view(rctx, Arc::clone(&slot)))?;
+            let returns = start.call_async::<MultiValue>((input.clone(), ctx)).await?;
+            let state = returns.front().cloned().unwrap_or(LuaValue::Nil);
+            if let Some(done) = done {
+                done.call_async::<()>((state, input, output, is_error))
+                    .await?;
+            }
+            let buf = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            Ok(match buf {
+                Some(buf) => LuaValue::UserData(lua.create_userdata(BufHandle::foreign(buf))?),
+                None => LuaValue::Nil,
+            })
+        }
+    })?;
+    t.set(
+        "restore",
+        wrap_nothrow(lua, name, "restore", restore_fn, |_lua, v| Ok(v))?,
+    )?;
+    Ok(())
 }
 
 fn tool_entry_to_lua(lua: &Lua, entry: &RegisteredTool) -> LuaResult<Table> {
@@ -1661,13 +1737,14 @@ fn wrap_restore(lua: &Lua, tool: String, f: Function) -> LuaResult<Function> {
     })
 }
 
-fn normalize_restore_ctx(lua: &Lua, v: Option<&LuaValue>) -> LuaResult<LuaValue> {
+fn parse_restore_ctx(lua: &Lua, v: Option<&LuaValue>) -> RestoreCtx {
     if let Some(LuaValue::UserData(ud)) = v
-        && ud.is::<LuaCtx>()
+        && let Ok(ctx) = ud.borrow::<LuaCtx>()
+        && let Some(rctx) = ctx.to_restore_ctx()
     {
-        return Ok(LuaValue::UserData(ud.clone()));
+        return rctx;
     }
-    let ctx = match v {
+    match v {
         Some(LuaValue::Table(t)) => {
             let string = |key| t.opt::<String>(key).ok().flatten();
             RestoreCtx {
@@ -1689,8 +1766,16 @@ fn normalize_restore_ctx(lua: &Lua, v: Option<&LuaValue>) -> LuaResult<LuaValue>
             }
         }
         _ => RestoreCtx::default(),
-    };
-    let ud = lua.create_userdata(LuaCtx::restore(ctx))?;
+    }
+}
+
+fn normalize_restore_ctx(lua: &Lua, v: Option<&LuaValue>) -> LuaResult<LuaValue> {
+    if let Some(LuaValue::UserData(ud)) = v
+        && ud.is::<LuaCtx>()
+    {
+        return Ok(LuaValue::UserData(ud.clone()));
+    }
+    let ud = lua.create_userdata(LuaCtx::restore(parse_restore_ctx(lua, v)))?;
     Ok(LuaValue::UserData(ud))
 }
 

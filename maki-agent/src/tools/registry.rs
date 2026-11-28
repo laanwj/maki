@@ -297,6 +297,7 @@ pub struct ViewStart {
     pub tool: Arc<str>,
     pub input: Value,
     pub ctx: ToolContext,
+    pub nested: bool,
 }
 
 pub struct ViewDone {
@@ -305,6 +306,7 @@ pub struct ViewDone {
     pub input: Value,
     pub output: String,
     pub is_error: bool,
+    pub nested: bool,
 }
 
 /// Holds the parsed input so start-event and `execute` share one parse pass.

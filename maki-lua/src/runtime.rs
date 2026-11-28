@@ -512,6 +512,7 @@ pub(crate) struct ActiveView {
     pub(crate) state: Option<RegistryKey>,
     pub(crate) handle: TaskHandle,
     pub(crate) claim: Arc<BufsClaim>,
+    pub(crate) nested: bool,
     activity: Arc<ViewActivity>,
 }
 
@@ -665,6 +666,7 @@ pub enum Request {
         call_id: Arc<str>,
         input: Value,
         ctx: Box<LuaCtx>,
+        nested: bool,
         reply: oneshot::Sender<Option<ViewStartReply>>,
     },
     ViewProgress {
@@ -678,6 +680,7 @@ pub enum Request {
         input: Value,
         output: String,
         is_error: bool,
+        nested: bool,
         reply: oneshot::Sender<()>,
     },
     #[cfg(test)]
@@ -5181,7 +5184,7 @@ async fn restore_view(lua: &Lua, item: &RestoreItem) -> Option<RestoreReply> {
         let resolve = |key: &RegistryKey| lua.registry_value::<Function>(key).ok();
         (
             fns.start.as_ref().and_then(resolve)?,
-            fns.done.as_ref().and_then(resolve)?,
+            fns.done.as_ref().and_then(resolve),
         )
     };
     let mut cell = TaskCell::new(
@@ -5195,39 +5198,39 @@ async fn restore_view(lua: &Lua, item: &RestoreItem) -> Option<RestoreReply> {
     let handle = Arc::clone(scope.handle());
     let tool = Arc::clone(&item.tool);
     let run = async {
-        let input_lua = json_to_lua(lua, &item.input).ok()?;
-        let ctx = lua
-            .create_userdata(LuaCtx::restore_view(RestoreCtx {
-                tool_output_lines: item.tool_output_lines,
-                state: item.state.clone(),
-                session_id: item.session_id.clone(),
-                task_id: item.task_id.clone(),
-                reason: item.reason,
-            }))
-            .ok()?;
+        let input_lua = json_to_lua(lua, &item.input)?;
+        let ctx = lua.create_userdata(LuaCtx::restore_view(RestoreCtx {
+            tool_output_lines: item.tool_output_lines,
+            state: item.state.clone(),
+            session_id: item.session_id.clone(),
+            task_id: item.task_id.clone(),
+            reason: item.reason,
+        }))?;
         let returns = start_fn
             .call_async::<MultiValue>((input_lua.clone(), ctx))
-            .await
-            .ok()?;
+            .await?;
         let mut returns = returns.into_iter();
         let state = returns.next().unwrap_or(LuaValue::Nil);
         let header = match returns.next() {
             None | Some(LuaValue::Nil) => None,
             Some(value) => header_result_from_lua(&item.tool, Ok(value)).snapshot(),
         };
-        let output = lua.create_string(&item.output).ok()?;
-        done_fn
-            .call_async::<()>((state, input_lua, output, item.is_error))
-            .await
-            .ok()?;
-        Some(header)
+        if let Some(done_fn) = done_fn {
+            let output = lua.create_string(&item.output)?;
+            done_fn
+                .call_async::<()>((state, input_lua, output, item.is_error))
+                .await?;
+        }
+        Ok::<_, mlua::Error>(header)
     };
     let render = async {
-        let restored = scope.scope_future(run).await;
-        if restored.is_none() {
-            tracing::warn!(tool = &*item.tool, "view restore failed");
-        }
-        let header = restored.flatten();
+        let header = match scope.scope_future(run).await {
+            Ok(header) => header,
+            Err(error) => {
+                tracing::warn!(tool = &*item.tool, %error, "view restore failed");
+                None
+            }
+        };
         run_inline_tasks(lua, &scope).await;
         replay_clicks(lua, &scope, &item.clicks, &item.tool).await;
         let body = resolve_root_buf(scope.handle()).map(|buf| buf.take());
@@ -6681,6 +6684,7 @@ pub fn spawn(
                             call_id,
                             input,
                             ctx,
+                            nested,
                             reply,
                         } => {
                             let found = rt.lua.app_data_ref::<ToolViewStore>().and_then(|store| {
@@ -6702,28 +6706,34 @@ pub fn spawn(
                             let live_tasks = Rc::clone(&rt.live_tasks);
                             let gate = Rc::clone(&gate);
                             spawn_local(async move {
-                                let slot = Some(gate.acquire().await);
+                                let _hold = nested.then(|| DrainHold::new(&gate));
+                                let slot = match nested {
+                                    true => None,
+                                    false => Some(gate.acquire().await),
+                                };
                                 let task_input = input.clone();
                                 let (state, header, handle, claim) = covered(
                                     slot,
                                     run_view_start(&lua, func, &tool, input, ctx),
                                 )
                                 .await;
-                                let (answer_tx, _) = oneshot::channel::<ToolCallReply>();
-                                let task = Rc::new(LiveTask {
-                                    id: call_id.to_string(),
-                                    handle: Arc::clone(&handle),
-                                    plugin: Arc::from(UNKNOWN_PLUGIN),
-                                    tool: Arc::clone(&tool),
-                                    input: task_input.clone(),
-                                    chat: None,
-                                    mailbox: None,
-                                    subagent: false,
-                                    answer: Rc::new(CallAnswer::new(answer_tx, None)),
-                                    move_lock: AsyncMutex::new(()),
-                                });
-                                live_tasks.borrow_mut().insert(task.id.clone(), task);
-                                let body = lock_cell(&handle).root_buf.clone();
+                                if !nested {
+                                    let (answer_tx, _) = oneshot::channel::<ToolCallReply>();
+                                    let task = Rc::new(LiveTask {
+                                        id: call_id.to_string(),
+                                        handle: Arc::clone(&handle),
+                                        plugin: Arc::from(UNKNOWN_PLUGIN),
+                                        tool: Arc::clone(&tool),
+                                        input: task_input.clone(),
+                                        chat: None,
+                                        mailbox: None,
+                                        subagent: false,
+                                        answer: Rc::new(CallAnswer::new(answer_tx, None)),
+                                        move_lock: AsyncMutex::new(()),
+                                    });
+                                    live_tasks.borrow_mut().insert(task.id.clone(), task);
+                                }
+                                let body = resolve_root_buf(&handle);
                                 if let Some(mut store) = lua.app_data_mut::<ToolViewStore>() {
                                     store.active.insert(
                                         instance,
@@ -6732,6 +6742,7 @@ pub fn spawn(
                                             state,
                                             handle,
                                             claim,
+                                            nested,
                                             activity: Arc::new(ViewActivity::new()),
                                         },
                                     );
@@ -6749,6 +6760,7 @@ pub fn spawn(
                                             input: task_input,
                                             output: String::new(),
                                             is_error: true,
+                                            nested,
                                             reply: done_tx,
                                         });
                                     }
@@ -6779,15 +6791,20 @@ pub fn spawn(
                                         state,
                                         Arc::clone(&active.handle),
                                         Arc::clone(&active.claim),
+                                        active.nested,
                                         activity,
                                     )
                                 })
                             });
-                            if let Some((func, state, handle, claim, activity)) = found {
+                            if let Some((func, state, handle, claim, nested, activity)) = found {
                                 let lua = rt.lua.clone();
                                 let gate = Rc::clone(&gate);
                                 spawn_local(async move {
-                                    let slot = Some(gate.acquire().await);
+                                    let _hold = nested.then(|| DrainHold::new(&gate));
+                                    let slot = match nested {
+                                        true => None,
+                                        false => Some(gate.acquire().await),
+                                    };
                                     covered(
                                         slot,
                                         run_view_progress(
@@ -6808,6 +6825,7 @@ pub fn spawn(
                             input,
                             output,
                             is_error,
+                            nested,
                             reply,
                         } => {
                             let found = rt.lua.app_data_mut::<ToolViewStore>().and_then(|mut store| {
@@ -6846,7 +6864,10 @@ pub fn spawn(
                                 activity.drain_progress().await;
                                 let output_len = output.len();
                                 if let Some(func) = func {
-                                    let slot = Some(gate.acquire().await);
+                                    let slot = match nested {
+                                        true => None,
+                                        false => Some(gate.acquire().await),
+                                    };
                                     covered(
                                         slot,
                                         run_view_done(
@@ -6860,27 +6881,30 @@ pub fn spawn(
                                     jobs: with_jobs(&lua, |store| store.reaper()),
                                     background: BackgroundTasks::of(&lua),
                                 });
-                                let is_current = live_tasks
-                                    .borrow()
-                                    .get(&*call_id)
-                                    .is_some_and(|task| Arc::ptr_eq(&task.handle, &handle));
-                                if is_current {
-                                    live_tasks.borrow_mut().remove(&*call_id);
-                                }
-                                if let Some(root) = resolve_root_buf(&handle) {
-                                    let bytes = lock_cell(&handle).bufs.text_bytes() + output_len;
-                                    let mut cell =
-                                        TaskCell::new(CancelToken::none(), None, None);
-                                    cell.root_buf = Some(root);
-                                    push_warm(
-                                        &warm_tools,
-                                        WarmTool {
-                                            id: call_id.to_string(),
-                                            handle: Arc::new(Mutex::new(cell)),
-                                            bytes,
-                                            _claim: claim,
-                                        },
-                                    );
+                                if !nested {
+                                    let is_current = live_tasks
+                                        .borrow()
+                                        .get(&*call_id)
+                                        .is_some_and(|task| Arc::ptr_eq(&task.handle, &handle));
+                                    if is_current {
+                                        live_tasks.borrow_mut().remove(&*call_id);
+                                    }
+                                    if let Some(root) = resolve_root_buf(&handle) {
+                                        let bytes =
+                                            lock_cell(&handle).bufs.text_bytes() + output_len;
+                                        let mut cell =
+                                            TaskCell::new(CancelToken::none(), None, None);
+                                        cell.root_buf = Some(root);
+                                        push_warm(
+                                            &warm_tools,
+                                            WarmTool {
+                                                id: call_id.to_string(),
+                                                handle: Arc::new(Mutex::new(cell)),
+                                                bytes,
+                                                _claim: claim,
+                                            },
+                                        );
+                                    }
                                 }
                                 let _ = reply.send(());
                             });

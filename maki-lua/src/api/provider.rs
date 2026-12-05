@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{Event, EventStream, KeyCode, KeyEventKind, KeyModifiers};
 use futures::StreamExt;
 use maki_agent::cancel::CancelToken;
+use maki_config::providers::ProvidersConfig;
 use maki_lua_macro::{lua_fn, lua_table};
 use maki_providers::AgentError;
 use maki_providers::plugin::{self, Hook, ProviderDecl, ProviderHooks, Registration};
@@ -653,6 +654,26 @@ fn is_selected(_lua: &Lua, #[ctx] owner: crate::api::Owner, slug: String) -> Lua
     Ok(owner.granted_providers.contains(&slug))
 }
 
+/// The provider's `max_contexts` from `providers.toml`: how many model
+/// contexts the endpoint can host at once. The task plugin holds one slot
+/// per running subagent on such a provider, the way it holds one
+/// `max_concurrent` slot per task, so sibling subagents queue instead of
+/// evicting each other's cache. A spec (`"ollama/glm-5.2"`) or a bare slug
+/// (`"ollama"`) both name the provider.
+///
+/// Unset, zero, or an unknown provider answers nil, which means unlimited.
+///
+/// @param spec string Model spec or provider slug.
+/// @return (integer|nil) The context limit, or nil when unlimited.
+#[lua_fn]
+fn max_contexts(_lua: &Lua, spec: String) -> LuaResult<Option<usize>> {
+    let slug = spec.split_once('/').map_or(spec.as_str(), |(slug, _)| slug);
+    Ok(ProvidersConfig::load_or_default()
+        .get(slug)
+        .and_then(|def| def.max_contexts)
+        .filter(|&limit| limit > 0))
+}
+
 /// The provider's own usage limits, the data behind `/usage`. A limit carries
 /// a provider label, a used percentage, its reset time in epoch milliseconds
 /// and a free-form detail. `plan` and `by_model_today` come back when the
@@ -1186,6 +1207,7 @@ lua_table! {
     "maki.provider" => pub(crate) fn create_provider_table(perms: &PluginPermissions, owner: crate::api::Owner, egress: NetEgress, grants: PluginPermissions, tx: Option<UnboundedSender<UiAction>>), DOCS [
         register(perms, owner, egress, grants),
         is_selected(owner),
+        max_contexts,
         usage(tx),
         http_error,
     ]
@@ -1210,6 +1232,7 @@ pub(crate) fn create_provider_namespace(
 
 #[cfg(test)]
 mod tests {
+    use maki_config::providers::{ProviderDef, ProvidersConfig};
     use maki_providers::ProviderUsage;
     use maki_providers::plugin::DeclAuthority;
     use maki_providers::test_support::isolated_home;
@@ -1746,5 +1769,39 @@ mod tests {
     fn an_api_key_env_needs_the_env_permission() {
         let error = register_refusal(false, r#", api_key_env = "AWS_SECRET_ACCESS_KEY""#);
         assert!(error.contains(API_KEY_ENV_NEEDS_ENV), "{error}");
+    }
+
+    /// The reader answers from providers.toml for a spec or a bare slug, and
+    /// nil for unset, zero, or unknown providers, so the task plugin gates
+    /// only where a limit is really declared.
+    #[test]
+    fn max_contexts_reads_spec_or_slug_and_nil_means_unlimited() {
+        let _home = isolated_home();
+        let mut config = ProvidersConfig::default();
+        config.providers.insert(
+            "probe".to_owned(),
+            ProviderDef {
+                max_contexts: Some(3),
+                ..Default::default()
+            },
+        );
+        config.providers.insert(
+            "zero".to_owned(),
+            ProviderDef {
+                max_contexts: Some(0),
+                ..Default::default()
+            },
+        );
+        config.save().unwrap();
+        let lua = provider_lua(false);
+        let read = |spec: &str| {
+            lua.load(format!(r#"return provider.max_contexts("{spec}")"#))
+                .eval::<Option<i64>>()
+                .unwrap()
+        };
+        assert_eq!(read("probe/model"), Some(3));
+        assert_eq!(read("probe"), Some(3));
+        assert_eq!(read("zero/model"), None);
+        assert_eq!(read("unset/model"), None);
     }
 }

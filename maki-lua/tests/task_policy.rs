@@ -19,15 +19,18 @@ use maki_agent::{
     AgentEvent, AgentMode, BufferSnapshot, CancelToken, Envelope, SharedBuf, SpanStyle,
     ToolDoneEvent, ToolOutput,
 };
+use maki_config::providers::{ProviderDef, ProvidersConfig};
 use maki_lua::test_support::{FAILED, ONE_TOOL, RUNNING, TOOL_MARK, runtime};
 use maki_lua::{MoveOutcome, PluginError, PluginHost};
 use maki_providers::provider::{BoxFuture, Provider};
+use maki_providers::test_support::isolated_home;
 use maki_providers::{
     AgentError, ContentBlock, Message, Model, ModelInfo, ProviderEvent, RequestOptions, Role,
     StopReason, StreamResponse, TokenUsage,
 };
 use maki_storage::id::SessionRef;
 use serde_json::{Value, json};
+use tempfile::TempDir;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 const TASK_PLUGIN_SRC: &str = include_str!("../../plugins/task/init.lua");
@@ -46,9 +49,11 @@ const UNKNOWN_SUBAGENT_ERR: &str = "unknown subagent type: bogus";
 const SUB_AGENT_ERROR_PREFIX: &str = "sub-agent error: ";
 
 const TASK_TOOL: &str = "task";
+const BATCH_TOOL: &str = "batch";
 const PROBE_TOOL: &str = "probe";
 const WAIT_TOOL: &str = "wait";
 const RELEASE_TOOL: &str = "release";
+const CTX_SLOT_TOOL: &str = "ctx_slot";
 const TASK_PROMPT: &str = "do the thing";
 const PLAIN_TEXT: &str = "plain text result";
 const RECOVERED_TEXT: &str = "summary after nudge";
@@ -73,6 +78,10 @@ const FIRST_CALL_ID: &str = "toolu_first";
 const SECOND_CALL_ID: &str = "toolu_second";
 const MOVED_RECEIPT: &str = "Subagent parked";
 const WAITING_FOR_SLOT: &str = "waiting for a free subagent slot";
+/// Mirrors the task plugin's `WAITING_FOR_CONTEXT` for the stub's provider.
+const WAITING_FOR_CONTEXT: &str = "waiting for a free context slot on test";
+/// Mirrors the task plugin's `RUNNING_ON` for the stub's model.
+const RUNNING_ON: &str = "running on test/model";
 /// Mirrors the task plugin's `FOREGROUND_NOTE` wording.
 const FOREGROUND_NOTE_HEAD: &str = "[Could not start in the background (";
 const FOREGROUND_NOTE_TAIL: &str = "Ran in the foreground.";
@@ -97,7 +106,7 @@ const SCENARIO_OPEN_PARKED: &str = "open_parked";
 const STUB_PRELUDE: &str = r#"
 recorder = {
   prompts = {}, closed = 0, sessions = 0, acquired = 0, released = 0,
-  notices = {}, acquire_attempts = 0,
+  notices = {}, acquire_attempts = 0, prompted = {},
 }
 local sessions = {}
 local parked = {}
@@ -240,7 +249,12 @@ maki.agent.session = function(ctx, opts)
   function sess:id() return opts.name end
   function sess:prompt(msg)
     recorder.prompts[#recorder.prompts + 1] = msg
-    return behaviors[opts.name](self, msg)
+    recorder.prompted[#recorder.prompted + 1] = opts.name
+    local behavior = behaviors[opts.name]
+    if not behavior and opts.name:match("^t%d+$") then
+      behavior = behaviors.parked
+    end
+    return behavior(self, msg)
   end
   function sess:close()
     if self.closed then return end
@@ -330,6 +344,8 @@ maki.api.register_tool({
       acquired = recorder.acquired,
       released = recorder.released,
       sem_size = recorder.sem_size,
+      acquire_attempts = recorder.acquire_attempts,
+      prompted = recorder.prompted,
       notices = recorder.notices,
       notice_count = #recorder.notices,
       scope = recorder.scope,
@@ -346,8 +362,97 @@ maki.api.register_tool({
 })
 "#;
 
+/// Reaches the runner's context slots the way a nested task call would: the
+/// same module instance the task tool dispatches through, with the calling
+/// task as the ancestry to ride under. Appended after the plugin source so
+/// the chunk-local `require` shim is in scope for its closures.
+const CTX_SLOT_SRC: &str = r#"
+local context_permits = {}
+
+maki.api.register_tool({
+  name = "ctx_slot",
+  description = "acquire or release a provider context slot directly",
+  schema = {
+    type = "object",
+    properties = {
+      action = { type = "string", description = '"acquire" or "release"' },
+      holder = { type = "string", description = "holder id to register" },
+      parent = {
+        type = "string",
+        description = "ancestry id to ride under, default the calling task",
+      },
+    },
+    required = { "action", "holder" },
+    additionalProperties = false,
+  },
+  audiences = { "main" },
+  handler = function(input, ctx)
+    local Runner = require("runner")
+    if input.action == "acquire" then
+      local permit = Runner.acquire_context(
+        "test/model",
+        input.holder,
+        input.parent or ctx:task_id(),
+        function() end
+      )
+      if not permit then
+        return "ungated"
+      end
+      context_permits[input.holder] = permit
+      return "gated"
+    end
+    local permit = assert(context_permits[input.holder], "no permit held")
+    context_permits[input.holder] = nil
+    permit:release()
+    return "released"
+  end,
+})
+"#;
+
 fn load_task_host() -> (Arc<ToolRegistry>, PluginHost) {
     load_task_host_with_opts(serde_json::Map::new())
+}
+
+const BATCH_PLUGIN_SRC: &str = include_str!("../../plugins/batch/init.lua");
+
+/// The real batch plugin on top of the task stubs, so one call can start
+/// many `task` children the way the model does.
+fn load_task_batch_host() -> (Arc<ToolRegistry>, PluginHost) {
+    let reg = Arc::new(ToolRegistry::new());
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let prelude = STUB_PRELUDE
+        .replace("@PLAIN_TEXT@", PLAIN_TEXT)
+        .replace("@RECOVERED_TEXT@", RECOVERED_TEXT)
+        .replace("@PROMPT_ERR@", PROMPT_ERR_MSG)
+        .replace("@RAISE_MSG@", RAISE_MSG)
+        .replace("@PARTIAL_TEXT@", PARTIAL_TEXT)
+        .replace("@CANCELLED_ERR@", CANCELLED_ERR)
+        .replace("@SESSION_ERROR_SCENARIO@", SCENARIO_SESSION_ERROR)
+        .replace("@OPEN_PARKED_SCENARIO@", SCENARIO_OPEN_PARKED)
+        .replace("@SESSION_OPEN_ERR@", SESSION_OPEN_ERR);
+    let source = format!(
+        r#"{prelude}
+local builtin_require = require
+local runner
+local function require(name)
+  if name == "runner" then
+    if runner == nil then
+      runner = (function()
+{TASK_RUNNER_SRC}
+      end)()
+    end
+    return runner
+  end
+  return builtin_require(name)
+end
+{TASK_PLUGIN_SRC}
+{CTX_SLOT_SRC}
+{BATCH_PLUGIN_SRC}
+"#
+    );
+    host.load_source_with_opts("task_policy", &source, serde_json::Map::new())
+        .unwrap();
+    (reg, host)
 }
 
 fn load_background_host() -> (Arc<ToolRegistry>, PluginHost) {
@@ -393,6 +498,7 @@ local function require(name)
   return builtin_require(name)
 end
 {TASK_PLUGIN_SRC}
+{CTX_SLOT_SRC}
 "#
     );
     host.load_source_with_opts("task_policy", &source, opts)?;
@@ -733,12 +839,16 @@ fn assigned_tier_failure_names_the_assignment(scenario: &str, expected: String) 
 /// more to the model than a bare "cancelled".
 #[test]
 fn interrupted_prompt_reports_the_partial_transcript() {
+    let _home = gated_test_provider();
     let (reg, _host) = load_task_host();
     let err = exec_tool(&reg, TASK_TOOL, task_input(SCENARIO_PARTIAL_ERROR, None)).unwrap_err();
     assert_eq!(
         err,
         format!("sub-agent interrupted ({CANCELLED_ERR}). Partial output:\n{PARTIAL_TEXT}")
     );
+    let snap = probe(&reg);
+    assert_eq!(snap["acquired"], json!(2));
+    assert_eq!(snap["released"], json!(2));
 }
 
 #[test]
@@ -856,7 +966,18 @@ impl ModelCall {
         id: &str,
         input: Value,
     ) -> Self {
-        Self::start_shaped(reg, chat, run, id, input, |_| {})
+        Self::start_tool(reg, chat, run, id, TASK_TOOL, input)
+    }
+
+    fn start_tool(
+        reg: &Arc<ToolRegistry>,
+        chat: &Chat,
+        run: &CancelToken,
+        id: &str,
+        tool: &str,
+        input: Value,
+    ) -> Self {
+        Self::start_shaped(reg, chat, run, id, tool, input, |_| {})
     }
 
     /// The same call on a ctx the test shaped: its own provider, its own scopes.
@@ -865,15 +986,17 @@ impl ModelCall {
         chat: &Chat,
         run: &CancelToken,
         id: &str,
+        tool: &str,
         input: Value,
         shape: impl FnOnce(&mut ToolContext),
     ) -> Self {
         let (mut ctx, events) = call_ctx(reg, chat.id, run, id);
         shape(&mut ctx);
         let reg = Arc::clone(reg);
+        let tool = tool.to_owned();
         let (result_tx, result) = sync_channel(1);
         thread::spawn(move || {
-            let _ = result_tx.send(exec(&reg, TASK_TOOL, input, &ctx));
+            let _ = result_tx.send(exec(&reg, &tool, input, &ctx));
         });
         Self { events, result }
     }
@@ -952,7 +1075,7 @@ fn a_moved_task_keeps_its_slot_and_the_next_task_waits_visibly() {
     assert_eq!(probe(&reg)["released"], json!(1));
 
     wait(&reg, json!({ "parked": SCENARIO_PARKED_SECOND }));
-    assert_eq!(buf_text(&waiting), "");
+    assert_eq!(buf_text(&waiting), RUNNING_ON);
     wait_movable(&mut second.events, SECOND_CALL_ID);
     release(&reg, SCENARIO_PARKED_SECOND);
     let result = second.finish();
@@ -1053,6 +1176,7 @@ fn start_live_task(
         chat,
         run,
         LIVE_CALL_ID,
+        TASK_TOOL,
         task_input(LIVE_NAME, None),
         |ctx| ctx.provider = provider,
     )
@@ -1172,7 +1296,7 @@ impl Provider for Scripted {
 /// hand over no body, or the row would show the error twice.
 #[test_case::test_case(vec![Turn::Call(peek_call()), Turn::Answer(LIVE_ANSWER)], None, Some(LIVE_ANSWER) ; "an_answer_takes_the_row")]
 #[test_case::test_case(vec![Turn::Call(peek_call()), Turn::Fault(FAULT_MSG)], Some(FAILED), None ; "a_fault_keeps_the_card")]
-#[test_case::test_case(vec![Turn::Fault(FAULT_MSG)], None, None ; "a_fault_before_any_frame_leaves_the_card_empty")]
+#[test_case::test_case(vec![Turn::Fault(FAULT_MSG)], Some(RUNNING), None ; "a_fault_before_any_frame_keeps_the_model_status")]
 fn a_finished_task_shows_its_verdict_once(
     turns: Vec<Turn>,
     status: Option<&str>,
@@ -1204,4 +1328,418 @@ fn a_finished_task_shows_its_verdict_once(
     let shown = card_lines(&card);
     let shown_status = shown.first().and_then(|(line, _)| line.split(' ').next());
     assert_eq!(shown_status, status, "{shown:?}");
+}
+/// An isolated home whose `test` provider — the stub model's — hosts one
+/// context, so runs on it gate the way a local inference server would.
+fn gated_test_provider() -> TempDir {
+    gated_test_provider_with(1)
+}
+
+fn gated_test_provider_with(n: usize) -> TempDir {
+    let home = isolated_home();
+    let mut config = ProvidersConfig::default();
+    config.providers.insert(
+        "test".to_owned(),
+        ProviderDef {
+            max_contexts: Some(n),
+            ..Default::default()
+        },
+    );
+    config.save().unwrap();
+    home
+}
+
+/// A provider that hosts one context runs one subagent at a time, the way a
+/// full `max_concurrent` runs one task per slot: the second parks on the
+/// provider's slot before its first prompt, with a row saying so, and only
+/// starts once the first releases.
+#[test]
+fn a_moved_batch_on_one_context_runs_one_subagent_at_a_time() {
+    let _home = gated_test_provider();
+    let (reg, mut host) = load_task_host();
+    let mut ui = host.take_ui_action_rx().unwrap();
+    let chat = Chat::live();
+    let (_run_trigger, run) = CancelToken::new();
+
+    let mut first = ModelCall::start(
+        &reg,
+        &chat,
+        &run,
+        FIRST_CALL_ID,
+        task_input(SCENARIO_PARKED, None),
+    );
+    wait_movable(&mut first.events, FIRST_CALL_ID);
+    assert_eq!(
+        request_move(&host.event_handle(), FIRST_CALL_ID),
+        MoveOutcome::Moved
+    );
+    let receipt = first.finish();
+    assert!(receipt.backgrounded);
+    assert!(reply_text(receipt).starts_with(MOVED_RECEIPT));
+    wait(&reg, json!({ "parked": SCENARIO_PARKED }));
+
+    let mut second = ModelCall::start(
+        &reg,
+        &chat,
+        &run,
+        SECOND_CALL_ID,
+        task_input(SCENARIO_PARKED_SECOND, None),
+    );
+    let waiting = wait_live_buf(&mut second.events, SECOND_CALL_ID);
+    assert_eq!(buf_text(&waiting), WAITING_FOR_CONTEXT);
+    wait(&reg, json!({ "acquires": 4 }));
+    let snap = probe(&reg);
+    assert_eq!(
+        snap["prompt_count"],
+        json!(1),
+        "the gated subagent must not have prompted"
+    );
+    assert_eq!(
+        snap["acquired"],
+        json!(3),
+        "both task slots and the one held context"
+    );
+
+    release(&reg, SCENARIO_PARKED);
+    assert_eq!(
+        done_text(&next_task_done(&mut ui)),
+        (PLAIN_TEXT.to_owned(), false)
+    );
+    wait(&reg, json!({ "parked": SCENARIO_PARKED_SECOND }));
+    assert_eq!(
+        buf_text(&waiting),
+        RUNNING_ON,
+        "the running model replaces the provider wait"
+    );
+    release(&reg, SCENARIO_PARKED_SECOND);
+    let result = second.finish();
+    assert!(!result.backgrounded);
+    assert_eq!(reply_text(result), PLAIN_TEXT);
+
+    let snap = probe(&reg);
+    assert_eq!(snap["acquired"], json!(4));
+    assert_eq!(
+        snap["released"],
+        json!(4),
+        "every task and context permit must be returned"
+    );
+}
+
+/// A run nested inside one that holds the slot rides under the same permit:
+/// waiting for its own would hang the parent that waits on its child, and
+/// the slot frees only when the last of them is done.
+#[test]
+fn a_nested_run_rides_under_its_parent_and_frees_the_slot_last() {
+    let _home = gated_test_provider();
+    let (reg, _host) = load_task_host();
+
+    assert_eq!(
+        exec_tool(
+            &reg,
+            CTX_SLOT_TOOL,
+            json!({ "action": "acquire", "holder": "outer" })
+        )
+        .unwrap(),
+        "gated"
+    );
+    // A call inside outer's run reports outer as its task, which is what the
+    // plugin hands the acquire as its ancestry.
+    let mut nested = stub_ctx(&AgentMode::Build);
+    nested.task_id = Some(Arc::from("outer"));
+    assert_eq!(
+        exec_tool_with_ctx(
+            &reg,
+            CTX_SLOT_TOOL,
+            json!({ "action": "acquire", "holder": "inner" }),
+            &nested
+        )
+        .unwrap(),
+        "gated"
+    );
+    assert_eq!(
+        probe(&reg)["acquired"],
+        json!(1),
+        "a ride must not take a second slot"
+    );
+
+    exec_tool(
+        &reg,
+        CTX_SLOT_TOOL,
+        json!({ "action": "release", "holder": "outer" }),
+    )
+    .unwrap();
+    assert_eq!(
+        probe(&reg)["released"],
+        json!(0),
+        "the parent's release must leave the slot to the riding child"
+    );
+
+    exec_tool(
+        &reg,
+        CTX_SLOT_TOOL,
+        json!({ "action": "release", "holder": "inner" }),
+    )
+    .unwrap();
+    assert_eq!(probe(&reg)["released"], json!(1));
+}
+
+/// A prompt that raises must not leak the context permit: the pcall path
+/// releases it, so the next run on the same provider starts at once.
+#[test]
+fn a_raising_prompt_does_not_leak_the_context_permit() {
+    let _home = gated_test_provider();
+    let (reg, _host) = load_task_host();
+    let err = exec_tool(&reg, TASK_TOOL, task_input(SCENARIO_RAISE, None)).unwrap_err();
+    assert!(err.contains(RAISE_MSG), "got: {err}");
+
+    let snap = probe(&reg);
+    assert_eq!(snap["acquired"], json!(2));
+    assert_eq!(snap["released"], json!(2));
+    assert_eq!(
+        exec_tool(&reg, TASK_TOOL, task_input(SCENARIO_PLAIN, None)).unwrap(),
+        PLAIN_TEXT
+    );
+}
+
+/// No declared `max_contexts` means no gating: the acquire answers ungated
+/// and no second semaphore is ever built.
+#[test]
+fn a_provider_without_a_context_limit_stays_ungated() {
+    let _home = isolated_home();
+    let (reg, _host) = load_task_host();
+    assert_eq!(
+        exec_tool(
+            &reg,
+            CTX_SLOT_TOOL,
+            json!({ "action": "acquire", "holder": "any" })
+        )
+        .unwrap(),
+        "ungated"
+    );
+    assert_eq!(probe(&reg)["sem_size"], json!(TASK_DEFAULT_MAX_CONCURRENT));
+}
+
+const BATCH_CALL_ID: &str = "toolu_batch";
+const THIRTEEN: usize = 13;
+
+/// A batch of thirteen subagents against eight task slots and one provider
+/// context: one child runs, five park on the global slots, seven on the
+/// provider's, and the batch's composed view must carry a waiting row for
+/// every parked child. The one field report this pins: a parked child with
+/// no row at all, which reads as a stuck task.
+#[test]
+fn a_batch_of_thirteen_shows_every_parked_childs_wait() {
+    let _home = gated_test_provider();
+    let (reg, _host) = load_task_batch_host();
+    let chat = Chat::live();
+    let (_run_trigger, run) = CancelToken::new();
+
+    let calls: Vec<Value> = (1..=THIRTEEN)
+        .map(|i| {
+            json!({
+                "tool": TASK_TOOL,
+                "parameters": {
+                    "description": format!("t{i}"),
+                    "prompt": TASK_PROMPT,
+                    "background": true,
+                },
+            })
+        })
+        .collect();
+    let mut batch = ModelCall::start_tool(
+        &reg,
+        &chat,
+        &run,
+        BATCH_CALL_ID,
+        BATCH_TOOL,
+        json!({ "tool_calls": calls }),
+    );
+
+    // Steady state: every child session is open, the one context holder is
+    // parked inside its prompt, and every other child is parked on a
+    // semaphore. Twenty-one attempts: eight task-slot grants, five slot
+    // waits, one context grant, seven context waits.
+    poll_until("all thirteen children reached their park", || {
+        let snap = probe(&reg);
+        (snap["sessions"] == json!(THIRTEEN)
+            && snap["prompt_count"] == json!(1)
+            && snap["acquire_attempts"] == json!(21))
+        .then_some(())
+    });
+
+    let composed = wait_live_buf(&mut batch.events, BATCH_CALL_ID);
+    let body = buf_text(&composed);
+    let slot_waits = body.matches(WAITING_FOR_SLOT).count();
+    let ctx_waits = body.matches(WAITING_FOR_CONTEXT).count();
+    assert_eq!(
+        (slot_waits, ctx_waits),
+        (5, 7),
+        "every parked child must show its waiting row:\n{body}"
+    );
+    assert_eq!(
+        body.matches(RUNNING_ON).count(),
+        1,
+        "the running child must say what it is on:\n{body}"
+    );
+
+    // The holder finishing returns both its permits, and the next context
+    // waiter takes over: the chain moves without a stuck child.
+    let holder = probe(&reg)["prompted"][0]
+        .as_str()
+        .expect("the holder prompted")
+        .to_owned();
+    release(&reg, &holder);
+    poll_until("the next child took the context", || {
+        let snap = probe(&reg);
+        (snap["prompt_count"] == json!(2)).then_some(())
+    });
+    let snap = probe(&reg);
+    assert_eq!(
+        snap["released"],
+        json!(2),
+        "both of the holder's permits returned"
+    );
+    assert_eq!(snap["acquired"], json!(11));
+
+    // Finish five children in all: every child left running then holds a
+    // task slot and a move hook, so the batch moves itself the way it does
+    // for the model, and the composed view keeps showing the waits.
+    for wanted in 3..=7 {
+        let running = probe(&reg)["prompted"][wanted - 2]
+            .as_str()
+            .expect("a holder prompted")
+            .to_owned();
+        release(&reg, &running);
+        poll_until("the next child took the context", || {
+            let snap = probe(&reg);
+            (snap["prompt_count"] == json!(wanted)).then_some(())
+        });
+    }
+    wait_movable(&mut batch.events, BATCH_CALL_ID);
+    let receipt = batch.finish();
+    assert!(
+        receipt.backgrounded,
+        "the batch must move once every child can"
+    );
+
+    // Post-move steady state: six children finished, one runs, six wait on
+    // the provider, and every waiting row is still on screen.
+    poll_until("the moved batch settled its rows", || {
+        let body = buf_text(&composed);
+        (body.matches(WAITING_FOR_CONTEXT).count() == 6 && body.matches(RUNNING_ON).count() == 1)
+            .then_some(())
+    });
+    let body = buf_text(&composed);
+    assert_eq!(body.matches(WAITING_FOR_SLOT).count(), 0, "{body}");
+    assert_eq!(body.matches(WAITING_FOR_CONTEXT).count(), 6, "{body}");
+    assert_eq!(
+        body.matches(RUNNING_ON).count(),
+        1,
+        "the running child must still say what it is on:\n{body}"
+    );
+}
+
+const EIGHT: usize = 8;
+
+/// The field-report shape: eight subagents in one batch against three
+/// provider contexts. Every child fits a global task slot, so all of them
+/// register their move hooks at once and the batch moves itself early,
+/// while five children are still parking on the provider. Exactly three
+/// permits may be outstanding, every parked child must show its row, and
+/// one silent task with no row and no prompt must not exist.
+#[test]
+fn a_batch_of_eight_on_three_contexts_grants_exactly_three() {
+    let _home = gated_test_provider_with(3);
+    let (reg, mut host) = load_task_batch_host();
+    let mut ui = host.take_ui_action_rx().unwrap();
+    let chat = Chat::live();
+    let (_run_trigger, run) = CancelToken::new();
+
+    let calls: Vec<Value> = (1..=EIGHT)
+        .map(|i| {
+            json!({
+                "tool": TASK_TOOL,
+                "parameters": {
+                    "description": format!("t{i}"),
+                    "prompt": TASK_PROMPT,
+                    "background": true,
+                },
+            })
+        })
+        .collect();
+    let mut batch = ModelCall::start_tool(
+        &reg,
+        &chat,
+        &run,
+        BATCH_CALL_ID,
+        BATCH_TOOL,
+        json!({ "tool_calls": calls }),
+    );
+
+    // Steady state: eight sessions, three prompts (the three holders), and
+    // sixteen attempts (eight task-slot grants, three context grants, five
+    // context waits). The batch must have moved itself by then.
+    poll_until("all eight children reached their park", || {
+        let snap = probe(&reg);
+        (snap["sessions"] == json!(EIGHT)
+            && snap["prompt_count"] == json!(3)
+            && snap["acquire_attempts"] == json!(16))
+        .then_some(())
+    });
+    let receipt = batch.finish();
+    assert!(
+        receipt.backgrounded,
+        "the batch must move itself once all children can"
+    );
+
+    let body = buf_text(&wait_live_buf(&mut batch.events, BATCH_CALL_ID));
+    let ctx_waits = body.matches(WAITING_FOR_CONTEXT).count();
+    let running = body.matches(RUNNING_ON).count();
+    assert_eq!(
+        (ctx_waits, running),
+        (5, 3),
+        "three holders running, five parked with rows, nothing silent:\n{body}"
+    );
+    let snap = probe(&reg);
+    assert_eq!(
+        snap["acquired"],
+        json!(11),
+        "eight task slots and exactly three context permits"
+    );
+    assert_eq!(snap["released"], json!(0), "nothing finished yet");
+    assert_eq!(
+        snap["prompted"].as_array().map(Vec::len),
+        Some(3),
+        "exactly the three holders prompted"
+    );
+
+    // Drain: release each holder in prompt order. The first five releases
+    // admit a waiter each; the last three find no waiter left. The permit
+    // count never exceeds three.
+    for round in 0..EIGHT {
+        let prompted: Vec<String> = probe(&reg)["prompted"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect();
+        release(&reg, &prompted[round]);
+        let admissions = (round + 1).min(EIGHT - 3);
+        let wanted_prompts = 3 + admissions;
+        poll_until("the released slot was taken or the run settled", || {
+            let snap = probe(&reg);
+            (snap["prompt_count"] == json!(wanted_prompts)).then_some(())
+        });
+        let snap = probe(&reg);
+        assert_eq!(
+            snap["acquired"],
+            json!(11 + admissions),
+            "one context permit per admitted waiter, never more than three live"
+        );
+    }
+    let done = next_task_done(&mut ui);
+    assert!(!done.is_error, "the batch reply must be clean");
+    let snap = probe(&reg);
+    assert_eq!(snap["acquired"], json!(16));
+    assert_eq!(snap["released"], json!(16), "every permit returned");
 }

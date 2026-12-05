@@ -19,6 +19,9 @@ local DEFAULT_OUTPUT_LINES = 3
 -- A task waiting for a slot has no subagent yet, so this is the one frame the
 -- plugin draws on the card itself.
 local WAIT_FRAME = { { { "waiting for a free subagent slot", "dim" } } }
+local WAITING_FOR_CONTEXT = "waiting for a free context slot on %s"
+local RUNNING_ON = "running on %s"
+local RUNNING_INHERITED = "running on the parent model"
 local MOVED_RECEIPT = "Subagent %s"
 -- The runtime tail names task_stop beside the id tag; the plugin's own line
 -- anchors task_message there, where the model first learns the id.
@@ -81,7 +84,7 @@ local function handler(input, ctx)
   -- pcall so a raised error cannot leak the permit or the session: left to
   -- the garbage collector it keeps the subagent's event relay alive on an
   -- idle VM.
-  local foreground_note, permit
+  local foreground_note, permit, context_permit
   local run_in_background = Runner.allow_background and input.background == true
   local ok, out = pcall(function()
     -- A background task moves before it waits for a slot, so a full house
@@ -107,7 +110,19 @@ local function handler(input, ctx)
     if not run_in_background then
       ctx:on_background(receipt)
     end
+    local model_spec = prepared.options.model_spec
+    context_permit = Runner.acquire_context(model_spec, sess:id(), ctx:task_id(), function()
+      local frame = { { { string.format(WAITING_FOR_CONTEXT, model_spec:match("^([^/]+)")), "dim" } } }
+      card:set_lines(frame, { head = #frame })
+      ctx:live_buf(card)
+    end)
+    card:set_lines({})
+
     if Runner.live then
+      local frame = {
+        { { model_spec and string.format(RUNNING_ON, model_spec) or RUNNING_INHERITED, "dim" } },
+      }
+      card:set_lines(frame, { head = #frame })
       ctx:live_buf(card)
     end
     return Runner.run(sess, prepared, card)
@@ -116,6 +131,9 @@ local function handler(input, ctx)
   sess:close(ok and out or { llm_output = tostring(out), is_error = true })
   if permit then
     permit:release()
+  end
+  if context_permit then
+    context_permit:release()
   end
   if not ok then
     error(out, 0)

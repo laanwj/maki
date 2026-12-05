@@ -148,6 +148,7 @@ declare maki: {
   provider: {
     register: @checked (spec: any) -> (),
     is_selected: @checked (slug: string) -> (boolean),
+    max_contexts: @checked (spec: string) -> (number?),
     usage: @checked (slug: string) -> (any, string?),
     http_error: @checked (res: any) -> (any),
     auth: {

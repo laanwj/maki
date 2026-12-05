@@ -5373,6 +5373,29 @@ select; it now answers from the same list.
 
 ---
 
+### `maki.provider.max_contexts()` {#maki-provider-max_contexts}
+
+```lua
+maki.provider.max_contexts({spec})
+```
+
+The provider's `max_contexts` from `providers.toml`: how many model
+contexts the endpoint can host at once. The task plugin holds one slot
+per running subagent on such a provider, the way it holds one
+`max_concurrent` slot per task, so sibling subagents queue instead of
+evicting each other's cache. A spec (`"ollama/glm-5.2"`) or a bare slug
+(`"ollama"`) both name the provider.
+
+Unset, zero, or an unknown provider answers nil, which means unlimited.
+
+**Parameters:**
+
+- `{spec}` (`string`) Model spec or provider slug.
+
+**Returns:** (`integer|nil`) The context limit, or nil when unlimited.
+
+---
+
 ### `maki.provider.usage()` {#maki-provider-usage}
 
 ```lua

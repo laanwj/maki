@@ -234,7 +234,7 @@ The rows show up once the call moves. Stopping a piece stops the whole call. Onl
 
 ### Limits
 
-A chat holds at most 16 background tasks. Moved tasks do not count against the limit on parallel tool calls. Moved subagents do count toward `max_concurrent`.
+A chat holds at most 16 background tasks. Moved tasks do not count against the limit on parallel tool calls. Moved subagents do count toward `max_concurrent`. A provider that sets `max_contexts` hands one of its context slots to each running subagent, so siblings wait their turn instead of evicting each other's cache ([Providers](/docs/providers/)).
 
 ### Lost tasks
 

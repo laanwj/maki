@@ -128,6 +128,70 @@ function Runner.acquire_slot(on_wait)
   return slots:acquire()
 end
 
+-- Provider context slots. A local inference server keeps one loaded context
+-- per running conversation, and `max_contexts` in providers.toml says how
+-- many it can host. One slot is held for a subagent's whole run, the way
+-- `slots` above holds one per task, so siblings on the same provider queue
+-- instead of evicting each other's cache. A subagent spawned by one that
+-- already holds the slot rides under the same permit: waiting for its own
+-- would hang the parent that is waiting on its child.
+local context_slots = {}
+
+local CONTEXT_PERMIT_RELEASED = "context slot permit already released"
+
+-- One tree per acquired slot: the permit and every holder riding under it,
+-- so the slot frees only when the last of them is done.
+local function context_release(state, holder, tree)
+  local released = false
+  return {
+    release = function()
+      if released then
+        error(CONTEXT_PERMIT_RELEASED, 2)
+      end
+      released = true
+      if state.holders[holder] == tree then
+        state.holders[holder] = nil
+      end
+      tree.refs = tree.refs - 1
+      if tree.refs == 0 then
+        tree.permit:release()
+      end
+    end,
+  }
+end
+
+-- {holder} is the subagent's session id, {parent} the task id its call runs
+-- under: "main" at the top level, the parent subagent's own id one level
+-- down, which is what makes a nested run ride instead of queue. Ungated
+-- providers answer nil. {on_wait} runs only while every slot for the
+-- provider is taken, right before the call parks for one.
+function Runner.acquire_context(spec: string?, holder: string, parent: string, on_wait: () -> ())
+  local slug = spec and spec:match("^([^/]+)")
+  local limit = slug and maki.provider.max_contexts(slug)
+  if not limit or limit < 1 then
+    return nil
+  end
+  local state = context_slots[slug]
+  if not state then
+    state = { sem = maki.async.semaphore(limit), holders = {} }
+    context_slots[slug] = state
+  end
+  local tree = state.holders[parent]
+  if tree then
+    state.holders[holder] = tree
+    tree.refs = tree.refs + 1
+    return context_release(state, holder, tree)
+  end
+  local permit = state.sem:try_acquire()
+  if not permit then
+    on_wait()
+    permit = state.sem:acquire()
+  end
+  tree = { permit = permit, refs = 1 }
+  state.holders[holder] = tree
+  return context_release(state, holder, tree)
+end
+
 local function bounded_errors(errors)
   local out = {}
   for i = 1, math.min(#errors, MAX_SCHEMA_ERRORS) do

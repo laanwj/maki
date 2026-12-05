@@ -71,6 +71,10 @@ pub struct Chat {
     /// A plugin task between runs: its run ended, its session did not. Kept
     /// by [`Self::track_run`] from the runs' own events.
     pub(crate) idle: bool,
+    /// Whether a run of this chat's own has ever been seen. A born-but-idle
+    /// chat without one has not been launched yet, which `/tasks` shows as its
+    /// own status.
+    pub(crate) ran: bool,
     /// Its run waits on expired credentials for the user's Enter. Any later
     /// event of the run, or the chat's end, lifts it, so it never goes stale.
     pub(crate) auth_parked: bool,
@@ -126,6 +130,7 @@ impl Chat {
             name,
             plugin: None,
             idle: false,
+            ran: false,
             auth_parked: false,
             backs_moved_call: false,
             parent: None,
@@ -166,7 +171,11 @@ impl Chat {
     pub(crate) fn task_status(&self) -> TaskStatus {
         match self.finish {
             Some((outcome, _)) => outcome.into(),
-            None if self.idle && !self.backs_moved_call => TaskStatus::Idle,
+            None if self.backs_moved_call => TaskStatus::Working,
+            // Born but never launched: queued on a slot, or a plugin session
+            // nobody has prompted yet.
+            None if self.idle && !self.ran => TaskStatus::Pending,
+            None if self.idle => TaskStatus::Idle,
             None => TaskStatus::Working,
         }
     }
@@ -184,6 +193,8 @@ impl Chat {
     /// single event marks the start. What trails a run, its transcript, its
     /// close and frozen renders, says nothing either way. Only a plugin task
     /// goes idle, but any run's own event means it no longer waits on auth.
+    /// The first one also marks the task as launched, which is what tells a
+    /// queued row from one that has run and gone quiet.
     pub(crate) fn track_run(&mut self, event: &AgentEvent) {
         let idle = match event {
             AgentEvent::Done { .. } | AgentEvent::Error { .. } => true,
@@ -194,6 +205,7 @@ impl Chat {
             | AgentEvent::LiveToolBuf { .. } => return,
             _ => false,
         };
+        self.ran = true;
         self.auth_parked = false;
         if self.plugin.is_some() {
             self.idle = idle;
@@ -726,8 +738,7 @@ impl Chat {
         self.messages_panel.tool_done(event);
     }
 
-    #[cfg(test)]
-    pub fn message_count(&self) -> usize {
+    pub(crate) fn message_count(&self) -> usize {
         self.messages_panel.message_count()
     }
 

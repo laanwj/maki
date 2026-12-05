@@ -16,7 +16,7 @@ use common::{
 use maki_agent::tools::test_support::stub_ctx;
 use maki_agent::tools::{ToolContext, ToolRegistry};
 use maki_agent::{
-    AgentEvent, AgentMode, BufferSnapshot, CancelToken, Envelope, SharedBuf, SpanStyle,
+    AgentEvent, AgentMode, BufferSnapshot, CancelToken, Envelope, PartStatus, SharedBuf, SpanStyle,
     ToolDoneEvent, ToolOutput,
 };
 use maki_config::providers::{ProviderDef, ProvidersConfig};
@@ -78,10 +78,17 @@ const FIRST_CALL_ID: &str = "toolu_first";
 const SECOND_CALL_ID: &str = "toolu_second";
 const MOVED_RECEIPT: &str = "Subagent parked";
 const WAITING_FOR_SLOT: &str = "waiting for a free subagent slot";
+/// Both waiting rows start with this; the status rows a task shows while it
+/// prepares or runs do not.
+const WAITING_ROW_PREFIX: &str = "waiting for a free";
+
 /// Mirrors the task plugin's `WAITING_FOR_CONTEXT` for the stub's provider.
 const WAITING_FOR_CONTEXT: &str = "waiting for a free context slot on test";
 /// Mirrors the task plugin's `RUNNING_ON` for the stub's model.
 const RUNNING_ON: &str = "running on test/model";
+/// Mirrors the task plugin's `STATUS_RESOLVING`, the row a child shows while
+/// `Runner.prepare` runs and the one a child stuck in resolution keeps.
+const STATUS_RESOLVING: &str = "resolving the model";
 /// Mirrors the task plugin's `FOREGROUND_NOTE` wording.
 const FOREGROUND_NOTE_HEAD: &str = "[Could not start in the background (";
 const FOREGROUND_NOTE_TAIL: &str = "Ran in the foreground.";
@@ -163,6 +170,11 @@ end
 
 maki.agent.resolve_model = function(ctx, opts)
   recorder.resolve_opts = opts
+  -- A child the model sent with this tier never gets past resolution, the
+  -- way one that hangs on a cold catalog does in the field.
+  if opts.tier == "stuck" then
+    return park("resolve-stuck")
+  end
   return { spec = "test/model", assigned_tier = opts.tier }
 end
 
@@ -265,6 +277,17 @@ maki.agent.session = function(ctx, opts)
     park(opts.name)
   end
   return sess
+end
+
+-- The real session announces itself with ToolLive::Task, which the batch's
+-- call_tool forwards to its on_task: the stub session cannot, so the
+-- wrapper here fires it for task children the same way.
+local real_call_tool = maki.agent.call_tool
+maki.agent.call_tool = function(ctx, name, input, opts)
+  if name == "task" and opts and opts.on_task and input and input.description then
+    opts.on_task(input.description)
+  end
+  return real_call_tool(ctx, name, input, opts)
 end
 
 maki.agent.list = function(opts)
@@ -1034,12 +1057,16 @@ fn a_moved_task_keeps_its_slot_and_the_next_task_waits_visibly() {
         FIRST_CALL_ID,
         task_input(SCENARIO_PARKED, None),
     );
-    let mut showed_waiting_row = false;
+    // The one status row the task ever attaches; its text names the phase.
+    let first_row = wait_live_buf(&mut first.events, FIRST_CALL_ID);
     next_event(&mut first.events, |event| {
-        showed_waiting_row |= matches!(event, AgentEvent::LiveToolBuf { .. });
         matches!(&event, AgentEvent::ToolMovable { movable: true, .. }).then_some(())
     });
-    assert!(!showed_waiting_row, "a free slot needs no waiting row");
+    assert!(
+        !buf_text(&first_row).starts_with(WAITING_ROW_PREFIX),
+        "a free slot needs no waiting row: {}",
+        buf_text(&first_row)
+    );
     assert_eq!(
         request_move(&host.event_handle(), FIRST_CALL_ID),
         MoveOutcome::Moved
@@ -1056,8 +1083,10 @@ fn a_moved_task_keeps_its_slot_and_the_next_task_waits_visibly() {
         SECOND_CALL_ID,
         task_input(SCENARIO_PARKED_SECOND, None),
     );
-    let waiting = wait_live_buf(&mut second.events, SECOND_CALL_ID);
-    assert_eq!(buf_text(&waiting), WAITING_FOR_SLOT);
+    let second_row = wait_live_buf(&mut second.events, SECOND_CALL_ID);
+    poll_until("the queued task shows what it waits on", || {
+        (buf_text(&second_row) == WAITING_FOR_SLOT).then_some(())
+    });
     wait(&reg, json!({ "acquires": 2 }));
     assert_eq!(
         request_move(&host.event_handle(), SECOND_CALL_ID),
@@ -1075,7 +1104,9 @@ fn a_moved_task_keeps_its_slot_and_the_next_task_waits_visibly() {
     assert_eq!(probe(&reg)["released"], json!(1));
 
     wait(&reg, json!({ "parked": SCENARIO_PARKED_SECOND }));
-    assert_eq!(buf_text(&waiting), RUNNING_ON);
+    poll_until("the granted task shows what it runs on", || {
+        (buf_text(&second_row) == RUNNING_ON).then_some(())
+    });
     wait_movable(&mut second.events, SECOND_CALL_ID);
     release(&reg, SCENARIO_PARKED_SECOND);
     let result = second.finish();
@@ -1385,8 +1416,10 @@ fn a_moved_batch_on_one_context_runs_one_subagent_at_a_time() {
         SECOND_CALL_ID,
         task_input(SCENARIO_PARKED_SECOND, None),
     );
-    let waiting = wait_live_buf(&mut second.events, SECOND_CALL_ID);
-    assert_eq!(buf_text(&waiting), WAITING_FOR_CONTEXT);
+    let second_row = wait_live_buf(&mut second.events, SECOND_CALL_ID);
+    poll_until("the gated task shows what it waits on", || {
+        (buf_text(&second_row) == WAITING_FOR_CONTEXT).then_some(())
+    });
     wait(&reg, json!({ "acquires": 4 }));
     let snap = probe(&reg);
     assert_eq!(
@@ -1406,11 +1439,9 @@ fn a_moved_batch_on_one_context_runs_one_subagent_at_a_time() {
         (PLAIN_TEXT.to_owned(), false)
     );
     wait(&reg, json!({ "parked": SCENARIO_PARKED_SECOND }));
-    assert_eq!(
-        buf_text(&waiting),
-        RUNNING_ON,
-        "the running model replaces the provider wait"
-    );
+    poll_until("the granted task shows what it runs on", || {
+        (buf_text(&second_row) == RUNNING_ON).then_some(())
+    });
     release(&reg, SCENARIO_PARKED_SECOND);
     let result = second.finish();
     assert!(!result.backgrounded);
@@ -1517,6 +1548,93 @@ fn a_provider_without_a_context_limit_stays_ungated() {
         "ungated"
     );
     assert_eq!(probe(&reg)["sem_size"], json!(TASK_DEFAULT_MAX_CONCURRENT));
+}
+
+/// The task reports itself as a part naming its session, so its status row
+/// lands on the session's own tab whatever call shape started it: working
+/// while it runs, the outcome when it ends.
+#[test]
+fn a_task_reports_itself_as_a_part_naming_its_session() {
+    let (reg, _host) = load_task_host();
+    let chat = Chat::live();
+    let (_run_trigger, run) = CancelToken::new();
+    let mut call = ModelCall::start(
+        &reg,
+        &chat,
+        &run,
+        FIRST_CALL_ID,
+        task_input(SCENARIO_PLAIN, None),
+    );
+    let receipt = call.finish();
+    assert_eq!(reply_text(receipt), PLAIN_TEXT);
+
+    let mut reports: Vec<(String, PartStatus)> = Vec::new();
+    while let Ok(envelope) = call.events.try_recv() {
+        if let AgentEvent::ToolParts { parts, .. } = envelope.event {
+            for part in parts {
+                reports.push((part.id.clone(), part.status));
+            }
+        }
+    }
+    assert_eq!(
+        reports,
+        vec![
+            (SCENARIO_PLAIN.to_owned(), PartStatus::Working),
+            (SCENARIO_PLAIN.to_owned(), PartStatus::Done),
+        ],
+        "one report per phase, naming the session: {reports:?}"
+    );
+}
+
+/// A batch child has no parts of its own: the task's set_parts answer is the
+/// nested-call refusal, and the batch reports the child instead.
+#[test]
+fn a_nested_task_leaves_its_report_to_the_batch() {
+    let (reg, _host) = load_task_batch_host();
+    let chat = Chat::live();
+    let (_run_trigger, run) = CancelToken::new();
+
+    let calls: Vec<Value> = [SCENARIO_PLAIN, SCENARIO_HAPPY]
+        .iter()
+        .map(|scenario| {
+            json!({
+                "tool": TASK_TOOL,
+                "parameters": { "description": scenario, "prompt": TASK_PROMPT },
+            })
+        })
+        .collect();
+    let mut batch = ModelCall::start_tool(
+        &reg,
+        &chat,
+        &run,
+        BATCH_CALL_ID,
+        BATCH_TOOL,
+        json!({ "tool_calls": calls }),
+    );
+    poll_until("both children finished", || {
+        let snap = probe(&reg);
+        (snap["prompt_count"] == json!(2)).then_some(())
+    });
+    let receipt = batch.finish();
+    assert!(!reply_text(receipt).is_empty());
+
+    // The batch's report names each child by its session; the child's own
+    // call never publishes parts (a nested set_parts is refused).
+    let mut part_ids: Vec<String> = Vec::new();
+    while let Ok(envelope) = batch.events.try_recv() {
+        if let AgentEvent::ToolParts { id, parts } = envelope.event {
+            assert_eq!(id, BATCH_CALL_ID, "parts hang under the batch call");
+            for part in parts {
+                part_ids.push(part.id.clone());
+            }
+        }
+    }
+    for name in [SCENARIO_PLAIN, SCENARIO_HAPPY] {
+        assert!(
+            part_ids.contains(&name.to_owned()),
+            "child {name} never reported by its session: {part_ids:?}"
+        );
+    }
 }
 
 const BATCH_CALL_ID: &str = "toolu_batch";
@@ -1742,4 +1860,55 @@ fn a_batch_of_eight_on_three_contexts_grants_exactly_three() {
     let snap = probe(&reg);
     assert_eq!(snap["acquired"], json!(16));
     assert_eq!(snap["released"], json!(16), "every permit returned");
+}
+
+/// A child stuck before any gate, here hanging in model resolution the way
+/// a cold-catalog lookup can in the field, still shows a status row from
+/// its first slice: no subtask may ever sit dark with no output and no
+/// status.
+#[test]
+fn a_child_stuck_before_the_gates_still_shows_a_preparing_row() {
+    let _home = gated_test_provider();
+    let (reg, _host) = load_task_batch_host();
+    let chat = Chat::live();
+    let (_run_trigger, run) = CancelToken::new();
+
+    let calls = vec![
+        json!({
+            "tool": TASK_TOOL,
+            "parameters": { "description": "stuck", "prompt": TASK_PROMPT, "model_tier": "stuck" },
+        }),
+        json!({
+            "tool": TASK_TOOL,
+            "parameters": { "description": "t1", "prompt": TASK_PROMPT, "background": true },
+        }),
+        json!({
+            "tool": TASK_TOOL,
+            "parameters": { "description": "t2", "prompt": TASK_PROMPT, "background": true },
+        }),
+    ];
+    let mut batch = ModelCall::start_tool(
+        &reg,
+        &chat,
+        &run,
+        BATCH_CALL_ID,
+        BATCH_TOOL,
+        json!({ "tool_calls": calls }),
+    );
+
+    // The two healthy children reach their parks; the stuck one never
+    // creates a session.
+    poll_until("the healthy children reached their parks", || {
+        let snap = probe(&reg);
+        (snap["sessions"] == json!(2) && snap["prompt_count"] == json!(1)).then_some(())
+    });
+
+    let body = buf_text(&wait_live_buf(&mut batch.events, BATCH_CALL_ID));
+    assert_eq!(body.matches(STATUS_RESOLVING).count(), 1, "{body}");
+    assert_eq!(body.matches(WAITING_FOR_CONTEXT).count(), 1, "{body}");
+    assert_eq!(body.matches(RUNNING_ON).count(), 1, "{body}");
+    assert!(
+        body.matches(WAITING_FOR_SLOT).count() == 0,
+        "the global slots are free here: {body}"
+    );
 }

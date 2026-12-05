@@ -51,7 +51,9 @@ async fn roundtrip(
 ///
 /// @return (table|nil, string|nil) Array of `{id, session, name, focused, status?, plugin?,
 ///   tool?, parent?, part?, wrapper?, started_at?, ended_at?, cost?}`, or nil and an error.
-///   `status` is `"working"`, `"idle"` (a plugin task between prompts), `"done"`,
+///   `status` is `"working"` while a run streams, `"pending"` before the first
+///   run (the session is open, queued on a slot or waiting for its first
+///   prompt), `"idle"` between the prompts of a plugin task, `"done"`,
 ///   `"error"` or `"cancelled"`. `session` is the chat session that `stop()` asks for.
 ///   `tool` is the tool whose call the task runs, like `"task"` or `"bash"`, and is
 ///   absent on a session a plugin opened on its own. `parent` is the id of the call
@@ -522,6 +524,92 @@ mod tests {
         assert_eq!(
             globals.get::<Option<String>>("flashed").unwrap().as_deref(),
             stop_error
+        );
+    }
+
+    /// A running row spins, a never-launched one blinks, and one between
+    /// prompts sits quiet, so a task queued on a slot is never mistaken for
+    /// any of the others. All three animate through host-side span baking,
+    /// so what the test pins is the span style the picker names, not a glyph.
+    #[test]
+    fn tasks_picker_marks_waiting_launched_and_running_rows_differently() {
+        let lua = Lua::new();
+        let globals = lua.globals();
+        globals.set("task_name", TASK_NAME).unwrap();
+        globals.set("chat_session", CHAT_SESSION).unwrap();
+        load_picker(
+            &lua,
+            &[ESC],
+            r#"
+            local tasks = {
+              {id = 'main', session = chat_session, name = 'chat', focused = true},
+              {id = 'toolu_run', session = chat_session, name = task_name, status = 'working'},
+              {id = 'toolu_wait', session = chat_session, name = task_name, status = 'pending'},
+              {id = 'toolu_quiet', session = chat_session, name = task_name, status = 'idle'},
+            }
+            maki = {
+                task = {
+                    list = function() return tasks end,
+                    focus = function() return true end,
+                    stop = function() return true end,
+                },
+                session = {current = function() return chat_session end},
+                fn = {joblist = function(_) return {} end, jobstop = function() end},
+                ui = {
+                    buf = function()
+                        return {set_lines = function(_, lines) rendered_lines = lines end}
+                    end,
+                    open_win = function() return fake_win(picker_keys) end,
+                    display_width = function(s) return #s end,
+                    flash = function() end,
+                },
+                api = {
+                    create_autocmd = function() end,
+                    register_command = function(opts) open_tasks = opts.handler end,
+                },
+                keymap = {set = function() end},
+            }
+        "#,
+            &[(
+                "picker_rows",
+                include_str!("../../../plugins/task/picker_rows.lua"),
+            )],
+            include_str!("../../../plugins/task/picker.lua"),
+        );
+        lua.load("open_tasks()").exec().unwrap();
+
+        let icons: Vec<String> = lua
+            .load(
+                r#"
+                local out = {}
+                for _, line in ipairs(rendered_lines) do
+                    local span = line[2]
+                    if span and span[2] ~= 'item' then
+                        out[#out + 1] = span[1] .. '=' .. span[2]
+                    end
+                end
+                return out
+            "#,
+            )
+            .eval()
+            .unwrap();
+        assert!(
+            icons.contains(&"· =spinner:accent".to_owned()),
+            "a working row must spin: {icons:?}"
+        );
+        assert!(
+            icons.contains(&"◌ =pulse:dim".to_owned()),
+            "a never-launched row must blink: {icons:?}"
+        );
+        assert!(
+            icons.contains(&"◌ =dim".to_owned()),
+            "a task between prompts must sit quiet: {icons:?}"
+        );
+        assert!(
+            !icons
+                .iter()
+                .any(|marker| marker.starts_with("✓ ") || marker.starts_with("✗ ")),
+            "no finished marker here: {icons:?}"
         );
     }
 

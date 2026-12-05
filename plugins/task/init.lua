@@ -22,6 +22,10 @@ local WAIT_FRAME = { { { "waiting for a free subagent slot", "dim" } } }
 local WAITING_FOR_CONTEXT = "waiting for a free context slot on %s"
 local RUNNING_ON = "running on %s"
 local RUNNING_INHERITED = "running on the parent model"
+local STATUS_OPENING = "opening the session"
+local STATUS_FINISHED = "finished"
+local STATUS_FAILED = "failed"
+local STATUS_STOPPED = "stopped"
 local MOVED_RECEIPT = "Subagent %s"
 -- The runtime tail names task_stop beside the id tag; the plugin's own line
 -- anchors task_message there, where the model first learns the id.
@@ -61,14 +65,23 @@ local function result_body(output, is_error, ctx)
 end
 
 local function handler(input, ctx)
-  local prepared, prepare_err = Runner.prepare(input, ctx)
+  -- One status buf for the whole run, attached in the first slice and only
+  -- mutated afterwards. A fresh buf per phase needs every attach to reach
+  -- its surface, and a call that moved before queuing sends the later ones
+  -- nowhere, freezing its row at a stale phase. One buf, registered once
+  -- before anything can move, keeps every phase visible wherever it first
+  -- landed: the transcript row, the batch's composed view, or a moved
+  -- call's tab, all of which render the buf they hold.
+  local status = maki.ui.buf({ scratch = true })
+  status:line({ { Runner.STATUS_RESOLVING, "dim" } })
+  ctx:live_buf(status)
+
+  local prepared, prepare_err = Runner.prepare(input, ctx, status)
   if prepare_err then
     return { llm_output = prepare_err, is_error = true }
   end
 
-  -- Scratch, so the host never picks this empty card as the row's body when it
-  -- looks for one on its own.
-  local card = maki.ui.buf({ scratch = true })
+  status:set_lines({ { { STATUS_OPENING, "dim" } } })
 
   -- Opened before the slot wait, so a moved task waiting for a slot can
   -- already take messages: they ride with its first prompt.
@@ -76,6 +89,24 @@ local function handler(input, ctx)
   if sess_err then
     return { llm_output = prepared.error_context .. sess_err, is_error = true }
   end
+
+  -- One report the UI can list the task by, naming the session so the
+  -- status row lands on the session's own tab. A nested call (a task in a
+  -- batch) has no parts of its own — the batch reports it — and set_parts
+  -- answers with an error there, which is expected and ignored.
+  local function report_as_part(stable, body)
+    ctx:set_parts({
+      {
+        id = sess:id(),
+        name = input.description,
+        tool = "task",
+        status = stable,
+        body = body,
+      },
+    })
+  end
+  report_as_part("working", status)
+
   local function receipt()
     local note = Runner.allow_background and STEER_NOTE or ""
     return string.format(MOVED_RECEIPT, prepared.options.name) .. note
@@ -89,8 +120,8 @@ local function handler(input, ctx)
   local ok, out = pcall(function()
     -- A background task moves before it waits for a slot, so a full house
     -- never holds the model's turn. Once moved it still queues for a slot
-    -- like any other task. A blocking task only gets its hook once it holds a
-    -- slot. Moving fails where background work is off (a zero
+    -- like any other task. A blocking task only gets its hook once it holds
+    -- a slot. Moving fails where background work is off (a zero
     -- --background-timeout), and then the task simply runs blocking.
     if run_in_background then
       ctx:on_background(receipt)
@@ -100,12 +131,11 @@ local function handler(input, ctx)
       end
     end
 
-    -- Shown only while every slot is taken, moved subagents included.
+    -- Each wait overwrites the row with what it waits on, and each grant
+    -- overwrites it in turn, so the row always names the phase it is in.
     permit = Runner.acquire_slot(function()
-      card:set_lines(WAIT_FRAME, { head = #WAIT_FRAME })
-      ctx:live_buf(card)
+      status:set_lines(WAIT_FRAME, { head = #WAIT_FRAME })
     end)
-    card:set_lines({})
 
     if not run_in_background then
       ctx:on_background(receipt)
@@ -113,19 +143,17 @@ local function handler(input, ctx)
     local model_spec = prepared.options.model_spec
     context_permit = Runner.acquire_context(model_spec, sess:id(), ctx:task_id(), function()
       local frame = { { { string.format(WAITING_FOR_CONTEXT, model_spec:match("^([^/]+)")), "dim" } } }
-      card:set_lines(frame, { head = #frame })
-      ctx:live_buf(card)
+      status:set_lines(frame, { head = #frame })
     end)
-    card:set_lines({})
 
-    if Runner.live then
-      local frame = {
-        { { model_spec and string.format(RUNNING_ON, model_spec) or RUNNING_INHERITED, "dim" } },
-      }
-      card:set_lines(frame, { head = #frame })
-      ctx:live_buf(card)
-    end
-    return Runner.run(sess, prepared, card)
+    -- The child that runs streams in its own task row; the status row says
+    -- what it runs on, so a queued sibling is never mistaken for one.
+    local frame = {
+      { { model_spec and string.format(RUNNING_ON, model_spec) or RUNNING_INHERITED, "dim" } },
+    }
+    status:set_lines(frame, { head = #frame })
+
+    return Runner.run(sess, prepared, status)
   end)
 
   sess:close(ok and out or { llm_output = tostring(out), is_error = true })
@@ -135,6 +163,15 @@ local function handler(input, ctx)
   if context_permit then
     context_permit:release()
   end
+  -- The last phase names the outcome, wherever the status row is on screen,
+  -- and the part's report settles the session's tab with it.
+  local cancelled = ctx:cancelled()
+  local failed = not ok or out.is_error
+  local final = cancelled and STATUS_STOPPED or failed and STATUS_FAILED or STATUS_FINISHED
+  if not Runner.live then
+    status:set_lines({ { { final, "dim" } } })
+  end
+  report_as_part(cancelled and "cancelled" or failed and "error" or "done", status)
   if not ok then
     error(out, 0)
   end

@@ -9,7 +9,7 @@ use std::mem;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use maki_agent::tools::{MAIN_TASK_ID, ToolRegistry};
+use maki_agent::tools::{MAIN_TASK_ID, TASK_TOOL_NAME, ToolRegistry};
 use maki_agent::{AgentEvent, PartStatus, SessionMailbox, ToolDoneEvent, ToolPart};
 use maki_lua::MoveOutcome;
 use maki_storage::id::MakiId;
@@ -98,13 +98,15 @@ impl TaskParent {
     }
 }
 
-/// `Idle` is a plugin task alive but quiet between prompts: neither a spinner
-/// nor "done" would be honest.
+/// `Pending` is a task born but never launched, queued on a slot or waiting
+/// for its first prompt. `Idle` is a plugin task alive but quiet between
+/// prompts: neither a spinner nor "done" would be honest.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, IntoStaticStr)]
 #[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
 pub(crate) enum TaskStatus {
     Working,
+    Pending,
     Idle,
     Done,
     Error,
@@ -113,7 +115,7 @@ pub(crate) enum TaskStatus {
 
 impl TaskStatus {
     fn is_live(self) -> bool {
-        matches!(self, Self::Working | Self::Idle)
+        matches!(self, Self::Working | Self::Pending | Self::Idle)
     }
 }
 
@@ -392,14 +394,13 @@ impl App {
         let mut outcome = None;
         if let Ok(idx) = self.chat_of_task(&done.id) {
             self.adopt_subagent(idx, &tool_owner(&done.tool));
-            self.chats[idx].backs_moved_call = true;
             // Its close can beat the receipt, and so can its final result
             // once its first plugin event adopted it.
             outcome = match self.chats[idx].task_status() {
                 TaskStatus::Done => Some(BackgroundOutcome::Done),
                 TaskStatus::Error => Some(BackgroundOutcome::Error),
                 TaskStatus::Cancelled => Some(BackgroundOutcome::Cancelled),
-                TaskStatus::Working | TaskStatus::Idle => None,
+                TaskStatus::Working | TaskStatus::Pending | TaskStatus::Idle => None,
             };
         } else if let Some(mut row) = self.chats[origin].tool_message(&done.id) {
             row.movable = false;
@@ -492,26 +493,42 @@ impl App {
     /// Makes the tabs of {call}'s parts match its last report: one per listed
     /// part while the call has a tab, and none otherwise. A part has no run of
     /// its own, so this is the only writer of its tab.
+    ///
+    /// A part that names a chat of its own — a subagent session the call
+    /// started — reports into that chat instead: its status row lands on the
+    /// session's tab, and the session keeps stopping alone, never the whole
+    /// call. A task part whose session is not born yet is held rather than
+    /// given a part tab, which would leave the task with two tabs once the
+    /// birth lands; the next report after the birth routes it.
     pub(super) fn sync_parts(&mut self, call: &str) {
-        let parts = match self.chat_of_task(call) {
-            Ok(_) => self.tool_parts.get(call).cloned().unwrap_or_default(),
-            Err(_) => Vec::new(),
+        let stored = self.tool_parts.get(call).cloned().unwrap_or_default();
+        let parent = self.chat_of_task(call).ok();
+        let tabbed: Vec<&ToolPart> = match parent {
+            Some(_) => stored.iter().collect(),
+            None => Vec::new(),
         };
         let unlisted = |chat: &Chat| {
             chat.part_of().is_some_and(|of| **of == *call)
                 && chat.task_id().is_some_and(|id| {
-                    !parts
+                    !tabbed
                         .iter()
                         .any(|part| **id == part_task_id(call, &part.id))
                 })
         };
         self.remove_chats(unlisted);
-        let Ok(parent) = self.chat_of_task(call) else {
-            return;
-        };
-        let call_end = self.chats[parent].finish_outcome();
-        let started = self.chats[parent].clock.as_ref().map(|clock| clock.started);
-        for part in parts {
+        let call_end = parent.and_then(|idx| self.chats[idx].finish_outcome());
+        let started = parent.and_then(|idx| self.chats[idx].clock.as_ref().map(|c| c.started));
+        for part in stored {
+            if let Ok(idx) = self.chat_of_task(&part.id) {
+                if self.deleted_tasks.contains(&part.id) {
+                    continue;
+                }
+                self.report_session_part(idx, &part, call_end);
+                continue;
+            }
+            if part.tool.as_ref() == TASK_TOOL_NAME || parent.is_none() {
+                continue;
+            }
             let id = part_task_id(call, &part.id);
             if self.deleted_tasks.contains(&id) {
                 continue;
@@ -522,6 +539,24 @@ impl App {
             };
             show_part(&mut self.chats[idx], &id, part, call_end);
         }
+    }
+
+    /// One report of a part that names a session: the row a queued session
+    /// lacks is the header its tab shows, and the part's body its status row.
+    /// A session that already spoke keeps its own transcript; the report then
+    /// only settles it.
+    fn report_session_part(&mut self, idx: usize, part: &ToolPart, call_end: Option<TaskOutcome>) {
+        if self.chats[idx].message_count() == 0 {
+            self.chats[idx].push(DisplayMessage::new(
+                DisplayRole::Tool(Box::new(ToolRole {
+                    id: part.id.clone(),
+                    status: ToolStatus::InProgress,
+                    name: Arc::clone(&part.tool),
+                })),
+                part.name.clone(),
+            ));
+        }
+        show_part(&mut self.chats[idx], &part.id, part.clone(), call_end);
     }
 
     /// A call ends or goes away on many paths: its result, a stop, a loss, a
@@ -626,11 +661,16 @@ impl App {
     }
 
     /// The tasks quitting, `/new` or a rewind would end, as opposed to the
-    /// tool tasks a turn owns. Counted the way `/tasks` lists them.
+    /// tool tasks a turn owns. Counted the way `/tasks` lists them. A queued
+    /// task counts like a running one: the turn is waiting on its result
+    /// either way.
     pub(crate) fn running_background_tasks(&self) -> impl Iterator<Item = &Chat> {
         self.chats.iter().filter(|chat| {
             chat.plugin.is_some()
-                && chat.task_status() == TaskStatus::Working
+                && matches!(
+                    chat.task_status(),
+                    TaskStatus::Working | TaskStatus::Pending
+                )
                 && !self.is_wrapper(chat)
         })
     }
@@ -662,13 +702,18 @@ impl App {
         let Some(id) = chat.task_id() else {
             return false;
         };
-        let working = |task: &Chat| task.task_status() == TaskStatus::Working;
+        let active = |task: &Chat| {
+            matches!(
+                task.task_status(),
+                TaskStatus::Working | TaskStatus::Pending
+            )
+        };
         let mut children = self
             .chats
             .iter()
             .filter(|child| child.parent.as_ref().map(TaskParent::call) == Some(id))
             .peekable();
-        children.peek().is_some() && (!working(chat) || children.any(working))
+        children.peek().is_some() && (!active(chat) || children.any(active))
     }
 
     /// Subagent chats only, in chat order.
@@ -1242,6 +1287,76 @@ mod tests {
         }));
     }
 
+    /// A queued session's tab has nothing of its own, so the part that names
+    /// it becomes its content: a header row, the status row live beneath it,
+    /// and settlement when the report says the task ended. The chat keeps
+    /// session semantics — it is no part of the call, and stops alone.
+    #[test]
+    fn a_part_that_names_a_session_reports_into_its_tab() {
+        let mut app = test_app();
+        let info = subagent_info(MONITOR_ID, BUILD_NAME);
+        app.open_plugin_task(&info, Arc::from(MONITOR_PLUGIN));
+        let tab = app.chat_of_task(MONITOR_ID).unwrap();
+        assert_eq!(app.chats[tab].task_status(), TaskStatus::Pending);
+
+        let body = Arc::new(SharedBuf::new());
+        app.update(agent_msg(AgentEvent::ToolParts {
+            id: MOVED_ID.into(),
+            parts: vec![ToolPart {
+                id: MONITOR_ID.into(),
+                name: BUILD_NAME.into(),
+                tool: TASK_TOOL_NAME.into(),
+                status: PartStatus::Working,
+                body: Some(Arc::clone(&body)),
+            }],
+        }));
+
+        assert!(
+            app.chats[tab].message_count() > 0,
+            "the header row holds the tab"
+        );
+        assert!(app.chats[tab].part_of().is_none(), "a session stops alone");
+        assert_eq!(app.chats[tab].task_status(), TaskStatus::Pending);
+
+        app.update(agent_msg(AgentEvent::ToolParts {
+            id: MOVED_ID.into(),
+            parts: vec![ToolPart {
+                id: MONITOR_ID.into(),
+                name: BUILD_NAME.into(),
+                tool: TASK_TOOL_NAME.into(),
+                status: PartStatus::Done,
+                body: Some(Arc::clone(&body)),
+            }],
+        }));
+        assert_eq!(app.chats[tab].task_status(), TaskStatus::Done);
+    }
+
+    /// A task part whose session is not born yet is held, not turned into a
+    /// part tab: the task would list twice once the birth lands, and the
+    /// next report after the birth routes the held one.
+    #[test]
+    fn a_task_part_without_a_session_is_held_not_tabbed() {
+        let mut app = test_app();
+        app.update(agent_msg(AgentEvent::ToolParts {
+            id: MOVED_ID.into(),
+            parts: vec![ToolPart {
+                id: MONITOR_ID.into(),
+                name: BUILD_NAME.into(),
+                tool: TASK_TOOL_NAME.into(),
+                status: PartStatus::Working,
+                body: None,
+            }],
+        }));
+        assert_eq!(app.chats.len(), 1, "no part tab for an unborn session");
+
+        // The birth lands late: the held report routes into the new chat.
+        let mut info = subagent_info(MONITOR_ID, BUILD_NAME);
+        info.parent_call = Some(MOVED_ID.into());
+        app.open_plugin_task(&info, Arc::from(MONITOR_PLUGIN));
+        let tab = app.chat_of_task(MONITOR_ID).unwrap();
+        assert!(app.chats[tab].message_count() > 0, "the held report routed");
+    }
+
     /// The quit flash and the input's wait count what `/tasks` lists: a
     /// moved batch is its running children, and itself once none of them runs.
     #[test_case(&[PartStatus::Working, PartStatus::Working], 2 ; "every_running_part")]
@@ -1490,13 +1605,60 @@ mod tests {
         app.open_plugin_task(&info, Arc::from(MONITOR_PLUGIN));
         let tasks = serde_json::to_value(app.tasks()).unwrap();
         assert_eq!(tasks[1]["id"], MONITOR_ID);
-        assert_eq!(tasks[1]["status"], "idle");
+        assert_eq!(tasks[1]["status"], "pending");
         assert_eq!(tasks[1]["plugin"], MONITOR_PLUGIN);
 
         assert!(app.stop_task(MONITOR_ID).is_ok());
         app.open_plugin_task(&info, Arc::from(MONITOR_PLUGIN));
         assert_eq!(app.chats.len(), 2);
         assert_eq!(app.chats[1].task_status(), TaskStatus::Cancelled);
+    }
+
+    /// A born task reads "pending" until its first run, "working" while the
+    /// run streams, and "idle" once it ends — the three states a queued row
+    /// has to be told apart from. The first prompt flips it on its own: a
+    /// slow endpoint may take a long time to answer, and the row spins from
+    /// the moment the task left the queue.
+    #[test]
+    fn a_task_row_names_launch_quiet_and_running() {
+        let mut app = test_app();
+        let info = subagent_info(MONITOR_ID, BUILD_NAME);
+        app.open_plugin_task(&info, Arc::from(MONITOR_PLUGIN));
+        assert_eq!(app.chats[1].task_status(), TaskStatus::Pending);
+
+        app.launch_task(MONITOR_ID);
+        assert_eq!(app.chats[1].task_status(), TaskStatus::Working);
+
+        plugin_event(&mut app, done());
+        assert_eq!(app.chats[1].task_status(), TaskStatus::Idle);
+    }
+
+    /// The launch signal cannot flip anything but a queued task: one that
+    /// already ran (idle between prompts), the main chat and an unknown id
+    /// all keep the state they have.
+    #[test]
+    fn a_launch_signal_only_flips_a_queued_task() {
+        let mut app = test_app();
+        let info = subagent_info(MONITOR_ID, BUILD_NAME);
+        app.open_plugin_task(&info, Arc::from(MONITOR_PLUGIN));
+        plugin_event(&mut app, done());
+        assert_eq!(app.chats[1].task_status(), TaskStatus::Idle);
+
+        app.launch_task(MONITOR_ID);
+        assert_eq!(
+            app.chats[1].task_status(),
+            TaskStatus::Idle,
+            "a task that already ran stays as it is"
+        );
+
+        let before: Vec<_> = app.chats.iter().map(Chat::task_status).collect();
+        app.launch_task(MISSING_ID);
+        app.launch_task(MAIN_TASK_ID);
+        let after: Vec<_> = app.chats.iter().map(Chat::task_status).collect();
+        assert_eq!(
+            before, after,
+            "an unknown id and the main chat change nothing"
+        );
     }
 
     /// `chat_index` is wiped at the end of every turn, so a tool task that

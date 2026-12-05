@@ -15,8 +15,9 @@ local Rows = require("picker_rows")
 local TITLE = " Tasks "
 local FILTER_PREFIX = "❯ "
 local TICK_MS = 100
--- A placeholder frame. The host swaps "spinner:*" spans for the live one, so
--- running rows spin without this plugin redrawing.
+-- Placeholder frames. The host swaps "spinner:*" and "pulse:*" spans for
+-- the live ones, so running rows spin and parked rows blink without this
+-- plugin redrawing.
 local RUNNING_ICON = "· "
 local MAIN_ICON = "● "
 -- The footer counts never animate, so they get a real bullet.
@@ -35,9 +36,14 @@ local FOOTER_KEYS =
 local HINT_KEY = "Ctrl+X"
 -- One level in, for a subagent listed under the task that started it.
 local NESTED_INDENT = "  "
--- The main chat has no status, so it falls through to MAIN.
+-- The main chat has no status, so it falls through to MAIN. The third entry
+-- is the animation a live row claims: a working task spins, a never-launched
+-- one blinks (it is queued, and will start when a slot frees), and a task
+-- between prompts sits quiet, so no state can be mistaken for another or
+-- for a finished row.
 local ICONS = {
-  working = { RUNNING_ICON, "accent", true },
+  working = { RUNNING_ICON, "accent", "spinner" },
+  pending = { IDLE_ICON, "dim", "pulse" },
   done = { DONE_ICON, "success" },
   error = { ERROR_ICON, "error" },
   cancelled = { CANCELLED_ICON, "dim" },
@@ -80,7 +86,7 @@ local function icon_of_row(row)
   end
   local job = row.job
   if job.status == "running" then
-    return RUNNING_ICON, "accent", true
+    return RUNNING_ICON, "accent", "spinner"
   end
   if job.exit_code == 0 then
     return DONE_ICON, "success"
@@ -142,14 +148,14 @@ local function render()
     end
     local selected = Rows.row_id(row) == board.sel_id
     local base = selected and "selected" or "item"
-    local icon, icon_style, spinning = icon_of_row(row)
+    local icon, icon_style, anim = icon_of_row(row)
     if selected then
       icon_style = "selected"
     end
-    -- Prefixed after the selection style so a running row keeps spinning on
+    -- Prefixed after the selection style so a live row keeps animating on
     -- the selection background.
-    if spinning then
-      icon_style = "spinner:" .. icon_style
+    if anim then
+      icon_style = anim .. ":" .. icon_style
     end
     local indent = row.depth and NESTED_INDENT or ""
     local line = { { "  " .. indent, base }, { icon, icon_style } }

@@ -115,6 +115,18 @@ Runner.live = opts.live
 Runner.live_lines = opts.live_lines
 Runner.schema = schema
 
+-- The status row texts for the phases of `prepare`, set on the buf init.lua
+-- hands in, so a child that hangs names the step it is on.
+Runner.STATUS_RESOLVING = "resolving the model"
+Runner.STATUS_TOOLS = "listing the tools"
+Runner.STATUS_PROMPT = "building the system prompt"
+
+local function set_status(status, text)
+  if status then
+    status:set_lines({ { { text, "dim" } } })
+  end
+end
+
 local slots = maki.async.semaphore(opts.max_concurrent)
 
 -- {on_wait} runs only when every slot is taken, right before the call parks
@@ -200,7 +212,7 @@ local function bounded_errors(errors)
   return table.concat(out, "\n")
 end
 
-function Runner.prepare(input, ctx)
+function Runner.prepare(input, ctx, status)
   local subagent_type = input.subagent_type or "research"
   if subagent_type ~= "research" and subagent_type ~= "general" then
     return nil, "unknown subagent type: " .. subagent_type
@@ -230,6 +242,7 @@ function Runner.prepare(input, ctx)
   if model_err then
     return nil, model_err
   end
+  set_status(status, Runner.STATUS_TOOLS)
 
   local audience = subagent_type == "research" and "research_sub" or "general_sub"
   local prompt_id = subagent_type == "research" and "research" or "general"
@@ -241,6 +254,7 @@ function Runner.prepare(input, ctx)
   if tools_err then
     return nil, tools_err
   end
+  set_status(status, Runner.STATUS_PROMPT)
 
   local system, system_err = maki.agent.system_prompt(ctx, {
     prompt_id = prompt_id,

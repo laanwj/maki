@@ -13,9 +13,10 @@ local COL_GAP = "  "
 
 local M = {}
 
--- An idle plugin task is waiting for its next prompt, not finished.
+-- An idle or pending plugin task is waiting (to start, or for its next
+-- prompt), not finished.
 local function alive(status)
-  return status == "working" or status == "idle"
+  return status == "working" or status == "idle" or status == "pending"
 end
 
 local function index_by_id(tasks)
@@ -157,7 +158,11 @@ function M.working(tasks)
   local by_id = index_by_id(tasks)
   local n = 0
   for _, task in ipairs(tasks) do
-    if task.status == "working" and not task.wrapper and not listed_parent(task, by_id) then
+    if
+      (task.status == "working" or task.status == "pending")
+      and not task.wrapper
+      and not listed_parent(task, by_id)
+    then
       n = n + 1
     end
   end

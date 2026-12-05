@@ -51,6 +51,8 @@ const USER_LABEL: &str = "you> ";
 const THINKING_LABEL: &str = "thinking> ";
 pub(crate) const SPINNER_STYLE_NAME: &str = "spinner";
 pub(crate) const SPINNER_STYLE_PREFIX: &str = "spinner:";
+pub(crate) const PULSE_STYLE_NAME: &str = "pulse";
+pub(crate) const PULSE_STYLE_PREFIX: &str = "pulse:";
 
 const CODE_OUTPUT_DIVIDER: &str = "────────────";
 const ANNOTATION_SEP: &str = " · ";

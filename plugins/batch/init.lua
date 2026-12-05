@@ -452,6 +452,12 @@ function Batch:watch(c, buf)
     if not self.muted then
       self:rerender()
     end
+    -- A task child's status row is also the report its own tab runs on: a
+    -- phase change re-publishes, so the part routes once the session's
+    -- birth has landed.
+    if c.tool == "task" then
+      self:publish_parts()
+    end
   end)
 end
 
@@ -676,23 +682,26 @@ end
 -- Once the batch moves, each child gets its own row under it in `/tasks`,
 -- with its own body. A batch that can never move never gets a row, so it
 -- reports nothing. A subagent child already has a row of its own.
+-- The tabs of the children the UI lists on their own: one part per child.
+-- A child whose session exists is named by it, so its status row lands on
+-- the session's own tab; before that the part carries its place id, which
+-- the UI holds for task children rather than tabbing, so the task never
+-- lists twice.
 function Batch:publish_parts()
   if not self.hooked then
     return
   end
   local parts = {}
   for i, c in ipairs(self.children) do
-    if not c.task_id then
-      -- A bash call without a description has an empty title.
-      local header = header_text(c)
-      parts[#parts + 1] = {
-        id = tostring(i),
-        name = header ~= "" and header or c.tool,
-        tool = c.tool,
-        status = c.stopped and CANCELLED_PART or PART_STATUS[c.status],
-        body = c.buf,
-      }
-    end
+    -- A bash call without a description has an empty title.
+    local header = header_text(c)
+    parts[#parts + 1] = {
+      id = c.task_id or tostring(i),
+      name = header ~= "" and header or c.tool,
+      tool = c.tool,
+      status = c.stopped and CANCELLED_PART or PART_STATUS[c.status],
+      body = c.buf,
+    }
   end
   self.ctx:set_parts(parts)
 end

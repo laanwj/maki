@@ -111,16 +111,33 @@ fn send_live_buf(lua: &mlua::Lua, buf: &mlua::AnyUserData) -> mlua::Result<()> {
         cell.root_buf = Some(Arc::clone(&shared));
         (cell.live.clone(), cell.live_sink.clone())
     };
-    if !crate::role::current(lua).is_executor()
-        && let Some(live) = live
-    {
-        let _ = live.event_tx.send(maki_agent::AgentEvent::LiveToolBuf {
-            id: live.tool_use_id.clone(),
-            body: Arc::clone(&shared),
-        });
-    }
-    if let Some(sink) = sink {
-        let _ = sink.send(ToolLive::Buf(shared));
+    let executor = crate::role::current(lua).is_executor();
+    // A row that reaches neither surface is a bug somewhere upstream: the
+    // root buf keeps it for the reply, but the live views never hear of it.
+    // Say so, with the call's id when it has one, instead of dropping it
+    // silently.
+    let name = live
+        .as_ref()
+        .map(|l| l.tool_use_id.clone())
+        .unwrap_or_else(|| format!("task-{}", lock_cell(&task).id));
+    if !executor {
+        if let Some(live) = live.as_ref() {
+            let _ = live.event_tx.send(maki_agent::AgentEvent::LiveToolBuf {
+                id: live.tool_use_id.clone(),
+                body: Arc::clone(&shared),
+            });
+        }
+        match sink {
+            Some(sink) => {
+                if sink.send(ToolLive::Buf(shared)).is_err() {
+                    tracing::warn!(task = %name, "live row dropped: the caller stopped listening");
+                }
+            }
+            None if live.is_none() => {
+                tracing::warn!(task = %name, "live row dropped: no live context and no sink");
+            }
+            None => {}
+        }
     }
     Ok(())
 }

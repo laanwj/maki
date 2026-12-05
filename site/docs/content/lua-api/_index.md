@@ -1006,8 +1006,8 @@ name the session now running or focused. What each event adds:
 - `"SessionCwdChanged"`: `data.cwd`, the session's new working
   directory, when `/cd` changes it.
 - `"TaskStatusChanged"`: `data.id`, `data.name`, and `data.status`
-  (`"working"`, `"idle"`, `"done"`, `"error"`, or `"cancelled"`), when a subagent starts
-  or changes status. A task a plugin opened with `maki.agent.session`
+  (`"pending"`, `"working"`, `"idle"`, `"done"`, `"error"`, or `"cancelled"`),
+  when a subagent starts or changes status. A task a plugin opened with `maki.agent.session`
   carries `data.plugin`, and `"idle"` is such a task between prompts. A
   task that comes back from disk already finished stays quiet, so
   reloading a session does not replay old tasks.
@@ -6276,7 +6276,9 @@ tool spawned has its tool call's id, one a plugin opened with
 
 **Returns:** (`table|nil`, `string|nil`) Array of `{id, session, name, focused, status?, plugin?,
   tool?, parent?, part?, wrapper?, started_at?, ended_at?, cost?}`, or nil and an error.
-  `status` is `"working"`, `"idle"` (a plugin task between prompts), `"done"`,
+  `status` is `"working"` while a run streams, `"pending"` before the first
+  run (the session is open, queued on a slot or waiting for its first
+  prompt), `"idle"` between the prompts of a plugin task, `"done"`,
   `"error"` or `"cancelled"`. `session` is the chat session that `stop()` asks for.
   `tool` is the tool whose call the task runs, like `"task"` or `"bash"`, and is
   absent on a session a plugin opened on its own. `parent` is the id of the call

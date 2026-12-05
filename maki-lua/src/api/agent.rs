@@ -33,7 +33,7 @@ use maki_providers::{
     AgentError, ContentBlock, ContextGauge, Message, Model, RequestOptions, Role, ThinkingConfig,
     add_cost,
 };
-use maki_storage::id::MakiId;
+use maki_storage::id::{MakiId, SessionRef};
 use maki_storage::now_epoch;
 use maki_storage::sessions::StoredThinking;
 use mlua::{
@@ -1219,6 +1219,14 @@ async fn session(
     let name = name.unwrap_or_default();
     let registry = BackgroundTasks::of(&lua);
     let ui = host_ui(&lua);
+    // Captured before the moves below: a session a call opened announces its
+    // birth to the UI once it has a state, and the values it needs are gone
+    // into the upstream and the registry by then.
+    let birth = (
+        ui.clone(),
+        Arc::clone(&plugin),
+        agent_ctx.session_id.as_ref().map(SessionRef::id),
+    );
     let adoption = match (&owner, &agent_ctx.call) {
         (None, Some(call)) => Some(Adoption {
             call: Arc::clone(call),
@@ -1413,6 +1421,25 @@ async fn session(
         };
         state.upstream.open_task(info.clone());
         let _ = state.subagent_info.set(info);
+    } else if let (Some(ui), plugin, Some(chat)) = birth {
+        // A session a call opened lists in /tasks from its birth, so a
+        // subagent queued on a slot is findable and stoppable before its
+        // first prompt. The OnceLock stays unset: the first prompt's info
+        // still carries the prompt and the answer channel.
+        let _ = ui.send(UiAction::PluginTaskOpened {
+            session: chat,
+            plugin,
+            info: Box::new(SubagentInfo {
+                parent_tool_use_id: state.cancellation.ui_id.clone(),
+                name: state.name.clone(),
+                prompt: None,
+                model: Some(state.params.model.spec()),
+                opts: Some(state.opts),
+                answer_tx: None,
+                control: Arc::clone(&state.cancellation.control),
+                parent_call: state.cancellation.parent_call(),
+            }),
+        });
     }
 
     let sess = lua.create_userdata(LuaSession {
@@ -2056,6 +2083,7 @@ async fn prompt(
         }
         None => None,
     };
+    let mut started = None;
     if s.background.is_none() && s.subagent_info.get().is_none() {
         let _ = s.subagent_info.set(SubagentInfo {
             parent_tool_use_id: cancellation.ui_id.clone(),
@@ -2067,6 +2095,20 @@ async fn prompt(
             control: Arc::clone(control),
             parent_call: cancellation.parent_call(),
         });
+        // The first prompt is the launch: the task left the queue, and its
+        // first answer may take a long time to arrive on a slow endpoint.
+        // Tell the UI now, so the row spins from launch instead of reading
+        // queued until the first token.
+        started = s
+            .params
+            .session_id
+            .as_ref()
+            .map(|session| (session.id(), cancellation.ui_id.clone()));
+    }
+    if let Some((chat, id)) = started
+        && let Some(ui) = host_ui(&lua)
+    {
+        let _ = ui.send(UiAction::PluginTaskStarted { session: chat, id });
     }
     // The run only reads the inbox after a turn, so a message sent while we
     // sat idle would cost a reply that ignores it plus one more turn. It rides

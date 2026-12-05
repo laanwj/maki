@@ -6,6 +6,11 @@ const SPINNER_FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '�
 const SPINNER_STRS: [&str; 10] = ["⠋ ", "⠙ ", "⠹ ", "⠸ ", "⠼ ", "⠴ ", "⠦ ", "⠧ ", "⠇ ", "⠏ "];
 const SPINNER_FRAME_MS: u128 = 80;
 
+/// A task parked on a slot is alive but going nowhere: its marker blinks
+/// instead of spinning, so it never reads as running or as finished.
+const PULSE_STRS: [&str; 2] = ["◌ ", "  "];
+const PULSE_FRAME_MS: u128 = 500;
+
 /// How long one glyph stays up. [`crate::repaint::Cadence::SPINNER`] paints at
 /// exactly this rate, so no two frames show the same glyph.
 pub const SPINNER_FRAME: Duration = Duration::from_millis(SPINNER_FRAME_MS as u64);
@@ -16,6 +21,10 @@ pub fn spinner_frame(elapsed_ms: u128) -> char {
 
 pub fn spinner_str(elapsed_ms: u128) -> &'static str {
     SPINNER_STRS[(elapsed_ms / SPINNER_FRAME_MS) as usize % SPINNER_STRS.len()]
+}
+
+pub fn pulse_str(elapsed_ms: u128) -> &'static str {
+    PULSE_STRS[(elapsed_ms / PULSE_FRAME_MS) as usize % PULSE_STRS.len()]
 }
 
 /// Spinners need a consistent time reference. Using a static epoch avoids
@@ -185,6 +194,13 @@ mod tests {
         let wrapped = spinner_frame(SPINNER_FRAME_MS * SPINNER_FRAMES.len() as u128);
         assert_eq!(first, wrapped);
         assert_ne!(first, spinner_frame(SPINNER_FRAME_MS));
+    }
+
+    #[test]
+    fn pulse_blinks_between_glyph_and_blank() {
+        assert_eq!(pulse_str(0), "◌ ");
+        assert_eq!(pulse_str(PULSE_FRAME_MS), "  ");
+        assert_eq!(pulse_str(PULSE_FRAME_MS * 2), "◌ ");
     }
 
     #[test]

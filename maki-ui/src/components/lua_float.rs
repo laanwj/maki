@@ -12,12 +12,15 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::mpsc::error::TryRecvError;
 use unicode_width::UnicodeWidthStr;
 
-use crate::animation::{animation_elapsed_ms, spinner_str};
+use crate::animation::{animation_elapsed_ms, pulse_str, spinner_str};
 use crate::components::split_layout::SplitReq;
 use crate::components::{
     Caret, Overlay, hint_footer, painted_caret, painted_width,
     scrollbar::render_vertical_scrollbar,
-    tool_display::{SPINNER_STYLE_NAME, SPINNER_STYLE_PREFIX, resolve_span_style},
+    tool_display::{
+        PULSE_STYLE_NAME, PULSE_STYLE_PREFIX, SPINNER_STYLE_NAME, SPINNER_STYLE_PREFIX,
+        resolve_span_style,
+    },
 };
 use crate::repaint::{Cadence, Dirty};
 use crate::theme;
@@ -926,10 +929,12 @@ fn adjust_scroll(
     offset
 }
 
-/// Same convention as tool snapshots: spinner-named spans bake to the live
-/// animation frame, so plugins animate without redrawing (floats already
-/// repaint every tick while open). `"spinner:<style>"` takes `<style>`, so
-/// rows can keep the glyph on e.g. their selection background.
+/// Same convention as tool snapshots: spinner- and pulse-named spans bake to
+/// the live animation frame, so plugins animate without redrawing (floats
+/// already repaint every tick while open). `"spinner:<style>"` and
+/// `"pulse:<style>"` take `<style>`, so rows can keep the glyph on e.g.
+/// their selection background. A spinner says work is happening; a pulse
+/// says the row is alive but parked.
 fn snapshot_to_line(sline: &SnapshotLine) -> Line<'_> {
     Line::from(
         sline
@@ -942,6 +947,14 @@ fn snapshot_to_line(sline: &SnapshotLine) -> Line<'_> {
                     Span::styled(
                         spinner_str(animation_elapsed_ms()),
                         theme::style_by_name(n.strip_prefix(SPINNER_STYLE_PREFIX).unwrap_or(n)),
+                    )
+                }
+                SpanStyle::Named(n)
+                    if n == PULSE_STYLE_NAME || n.starts_with(PULSE_STYLE_PREFIX) =>
+                {
+                    Span::styled(
+                        pulse_str(animation_elapsed_ms()),
+                        theme::style_by_name(n.strip_prefix(PULSE_STYLE_PREFIX).unwrap_or(n)),
                     )
                 }
                 style => Span::styled(span.text.clone(), resolve_span_style(style)),
@@ -1114,6 +1127,21 @@ mod tests {
         };
         let baked = snapshot_to_line(&line);
         assert_ne!(baked.spans[0].content, placeholder);
+        assert_eq!(baked.spans[0].style, theme::style_by_name(expected_style));
+    }
+
+    #[test_case("pulse", "pulse" ; "bare_pulse_name")]
+    #[test_case("pulse:dim", "dim" ; "prefixed_pulse_name_takes_suffix_style")]
+    fn pulse_span_bakes_to_the_blink_frame(span_style: &str, expected_style: &str) {
+        let line = SnapshotLine {
+            spans: vec![SnapshotSpan {
+                text: "◌ ".to_string(),
+                style: SpanStyle::Named(span_style.into()),
+            }],
+        };
+        let baked = snapshot_to_line(&line);
+        let expected = crate::animation::pulse_str(crate::animation::animation_elapsed_ms());
+        assert_eq!(baked.spans[0].content, expected);
         assert_eq!(baked.spans[0].style, theme::style_by_name(expected_style));
     }
 

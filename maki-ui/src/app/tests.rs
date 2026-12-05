@@ -35,13 +35,14 @@ use maki_agent::agent::TranscriptError;
 use maki_agent::command::{CommandScope, CustomCommand};
 use maki_agent::permissions::{DEFAULT_DENY_GUIDANCE, PermissionAnswer, PermissionManager};
 use maki_agent::session::NOTHING_TO_STORE;
-use maki_agent::tools::ToolRegistry;
+use maki_agent::tools::{TASK_TOOL_NAME, ToolRegistry};
 use maki_agent::{
     AgentMode, BackgroundNotice, BufferSnapshot, CallRecord, Cutter, DoneReason, EndReason,
     HistorySnapshot, ImageMediaType, ImageSource, McpConfigErrors, McpPromptArg, McpPromptInfo,
-    McpServerInfo, McpServerStatus, McpSnapshot, McpSnapshotReader, RunTotals, SessionControl,
-    SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle, SteerKind, SubagentInfo, TaskLabel,
-    ToolDoneEvent, ToolOutput, ToolStartEvent, Transcript, TurnCompleteEvent, result_notice,
+    McpServerInfo, McpServerStatus, McpSnapshot, McpSnapshotReader, PartStatus, RunTotals,
+    SessionControl, SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle, SteerKind, SubagentInfo,
+    TaskLabel, ToolDoneEvent, ToolOutput, ToolPart, ToolStartEvent, Transcript, TurnCompleteEvent,
+    result_notice,
 };
 use maki_config::project::{self, TrustMode, TrustQuestion, TrustState};
 use maki_config::{
@@ -13489,6 +13490,65 @@ fn opened_at_the_move(app: &mut App, info: SubagentInfo) {
     app.open_plugin_task(&info, Arc::from(SLOW_TOOL));
 }
 
+/// The field shape: the session is born (listed in /tasks) while its task
+/// call still runs inline, and the call then moves to the background before
+/// the subagent ever prompts. The born tab reads "pending", its content is
+/// the part the task reports — a header row with the status row live
+/// beneath it — and the first prompt lands once the session launches.
+#[test]
+fn a_born_session_whose_call_moves_before_it_prompts_queues_visibly() {
+    let mut app = streaming_app();
+    let buf = Arc::new(SharedBuf::new());
+    app.update(agent_msg(tool_start(MOVED_ID, SLOW_TOOL)));
+    app.update(agent_msg(AgentEvent::LiveToolBuf {
+        id: MOVED_ID.into(),
+        body: Arc::clone(&buf),
+    }));
+    // The birth: the session lists in /tasks before any prompt.
+    let control = Arc::new(SessionControl::default());
+    let mut birth = subagent_info_with_tx(MOVED_ID, RESEARCH_NAME, None);
+    birth.control = Arc::clone(&control);
+    app.open_plugin_task(&birth, Arc::from(SLOW_TOOL));
+    let tab = app.chat_of_task(MOVED_ID).unwrap();
+    assert_eq!(app.chats[tab].task_status(), TaskStatus::Pending);
+
+    // The call moves with the subagent still queued, and the task's own
+    // report names the session: the header row holds the tab open.
+    app.update(agent_msg(moved_done(MOVED_ID)));
+    app.update(agent_msg(AgentEvent::ToolParts {
+        id: MOVED_ID.into(),
+        parts: vec![ToolPart {
+            id: MOVED_ID.into(),
+            name: RESEARCH_NAME.into(),
+            tool: TASK_TOOL_NAME.into(),
+            status: PartStatus::Working,
+            body: Some(Arc::clone(&buf)),
+        }],
+    }));
+
+    assert_eq!(app.chats[tab].task_status(), TaskStatus::Pending);
+    assert!(
+        app.chats[tab].message_count() > 0,
+        "the reported row must hold the tab open"
+    );
+    assert!(
+        app.running_background_tasks()
+            .any(|chat| chat.task_id().is_some_and(|id| id.as_ref() == MOVED_ID)),
+        "a queued task still counts as work the turn awaits"
+    );
+
+    // The session launches: the prompt lands, the run streams, the row works.
+    let mut launched = birth.clone();
+    launched.prompt = Some(SUBAGENT_PROMPT.into());
+    speak_after_the_move(&mut app, launched);
+    assert_eq!(app.chats[tab].task_status(), TaskStatus::Working);
+    let prompts = (0..app.chats[tab].message_count())
+        .filter_map(|i| app.chats[tab].message_at(i))
+        .filter(|m| m.role == DisplayRole::User)
+        .count();
+    assert_eq!(prompts, 1, "the prompt shows once the session launches");
+}
+
 /// A `task` call that moved before its subagent spoke got a tab copied from
 /// its row. Whatever names the session first, its first event or the host
 /// opening it, completes the tab: it takes messages and answers prompts,
@@ -13996,8 +14056,9 @@ fn a_moved_subagent_works_until_its_call_ends() {
     assert_eq!(app.running_background_tasks().count(), 1);
 }
 
-/// A session a moved call opens shows up idle, and no prompt of it says so
-/// when it starts. Its run's own events are what mark it working.
+/// A session a moved call opens shows up pending, since nothing has launched
+/// it yet, and no prompt of it says so when it starts. Its run's own events
+/// are what mark it working.
 #[test]
 fn a_session_opened_under_a_moved_call_works_once_it_runs() {
     let mut app = test_app();
@@ -14006,7 +14067,7 @@ fn a_session_opened_under_a_moved_call_works_once_it_runs() {
         Arc::from(SLOW_TOOL),
     );
     let tab = app.chat_of_task(NESTED_TASK_ID).unwrap();
-    assert_eq!(app.chats[tab].task_status(), TaskStatus::Idle);
+    assert_eq!(app.chats[tab].task_status(), TaskStatus::Pending);
 
     moved_subagent_event(
         &mut app,

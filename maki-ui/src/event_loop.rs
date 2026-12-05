@@ -1716,6 +1716,11 @@ impl<'t> EventLoop<'t> {
                     rt.app.open_plugin_task(&info, plugin);
                 }
             }
+            UiAction::PluginTaskStarted { session, id } => {
+                if let Some(rt) = self.sessions.iter_mut().find(|rt| rt.id() == session) {
+                    rt.app.launch_task(&id);
+                }
+            }
             UiAction::PluginTaskEnded { session, id, end } => {
                 if let Some(rt) = self.sessions.iter_mut().find(|rt| rt.id() == session) {
                     rt.app.end_task(&id, end.into());

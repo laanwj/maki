@@ -904,6 +904,12 @@ pub enum UiAction {
         plugin: Arc<str>,
         info: Box<SubagentInfo>,
     },
+    /// A session a call opened submitted its first prompt: the task left the
+    /// queue and is running, whenever its first answer arrives.
+    PluginTaskStarted {
+        session: MakiId,
+        id: String,
+    },
     /// How moved call `id` ended, when its final reply cannot say. A stopped
     /// call's reply often reads as a failure, since its process was killed,
     /// so `Cancelled` comes first. A `Lost` call never replies at all.

@@ -308,7 +308,104 @@ fn a_background_task_waiting_for_a_slot_returns_its_receipt_at_once() {
     }
 }
 
-/// A ctx session has its own answer channel, so its prompt reaches the user.
+/// A subagent queued on a slot lists in /tasks from its session's birth:
+/// the second task waits on the global slot and never prompts, and the UI
+/// still hears of its session, with no prompt to show yet.
+#[test]
+fn a_task_waiting_for_a_slot_is_listed_from_its_birth() {
+    let mut host = Host::task_with_slots(Arc::new(ToolRegistry::new()), 1);
+    let chat = Chat::live();
+    let parked = Parked::new(RESULT);
+    let (_run, run_token) = CancelToken::new();
+    let (mut first, _) = call_ctx(&host.reg, chat.id, &run_token, CALL_ID);
+    first.provider = Arc::clone(&parked.provider);
+    let (mut second, _) = call_ctx(&host.reg, chat.id, &run_token, SECOND_CALL_ID);
+    second.provider = Arc::clone(&parked.provider);
+
+    assert!(exec(&host.reg, TASK_TOOL, task_input(), &first).backgrounded);
+    parked.wait_started();
+
+    let reg = Arc::clone(&host.reg);
+    let (receipt_tx, receipt_rx) = sync_channel(1);
+    thread::spawn(move || {
+        receipt_tx
+            .send(exec(&reg, TASK_TOOL, task_input(), &second))
+            .ok();
+    });
+    assert!(
+        receipt_rx
+            .recv_timeout(WAIT)
+            .expect("the receipt must not wait for a free slot")
+            .backgrounded
+    );
+    assert!(parked.started.try_recv().is_err(), "the slot is still held");
+
+    let mut opened: Vec<(MakiId, String, String, bool)> = Vec::new();
+    let mut started: Vec<(MakiId, String)> = Vec::new();
+    let mut dones: Vec<ToolDoneEvent> = Vec::new();
+    // One drain for the whole test: whatever it consumes is kept, so the
+    // done events a later assertion needs never get dropped on the floor.
+    fn drain(
+        host: &mut Host,
+        opened: &mut Vec<(MakiId, String, String, bool)>,
+        started: &mut Vec<(MakiId, String)>,
+        dones: &mut Vec<ToolDoneEvent>,
+    ) {
+        while let Ok(action) = host.ui.try_recv() {
+            match action {
+                UiAction::PluginTaskOpened {
+                    session,
+                    plugin,
+                    info,
+                } => opened.push((
+                    session,
+                    plugin.to_string(),
+                    info.parent_tool_use_id,
+                    info.prompt.is_none(),
+                )),
+                UiAction::PluginTaskStarted { session, id } => started.push((session, id)),
+                UiAction::PluginTaskEvent { envelope, .. } => {
+                    if let AgentEvent::ToolDone(done) = envelope.event {
+                        dones.push(*done);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    drain(&mut host, &mut opened, &mut started, &mut dones);
+    for id in [CALL_ID, SECOND_CALL_ID] {
+        let found = opened
+            .iter()
+            .find(|(session, plugin, task, _)| {
+                session == &chat.id && plugin == PLUGIN && task == id
+            })
+            .unwrap_or_else(|| panic!("task {id} never announced its birth: {opened:?}"));
+        assert!(found.3, "a birth carries no prompt: {opened:?}");
+    }
+
+    parked.release.send(()).unwrap();
+    parked.release.send(()).unwrap();
+
+    // Each first prompt announced the launch, so a slow first answer can
+    // never leave a running task reading as queued.
+    poll_until("both tasks announced their launch and finished", || {
+        drain(&mut host, &mut opened, &mut started, &mut dones);
+        (started
+            .iter()
+            .any(|(session, task)| session == &chat.id && task == CALL_ID)
+            && started
+                .iter()
+                .any(|(session, task)| session == &chat.id && task == SECOND_CALL_ID)
+            && [CALL_ID, SECOND_CALL_ID]
+                .iter()
+                .all(|id| dones.iter().any(|done| done.id == *id)))
+        .then_some(())
+    });
+    for done in &dones {
+        assert_eq!(done_text(done), (RESULT.to_owned(), false));
+    }
+}
 /// One opened inside another subagent is denied instead, because the answer
 /// would go to the outer one. The subagent dispatches through the global
 /// registry, so the tools live there.

@@ -1588,17 +1588,35 @@ impl MovableBatch {
 
     /// Waits for the batch to say it is made of {want}, as `(id, name, status)`.
     fn wait_parts(&mut self, want: &[(&str, &str, PartStatus)]) {
-        poll_until(&format!("parts never became {want:?}"), || {
-            iter::from_fn(|| self.events.try_recv().ok())
-                .any(|envelope| match &envelope.event {
-                    AgentEvent::ToolParts { id, parts } if id == BATCH_ID => parts
-                        .iter()
-                        .map(|part| (part.id.as_str(), part.name.as_str(), part.status))
-                        .eq(want.iter().copied()),
-                    _ => false,
-                })
-                .then_some(())
-        });
+        let mut history: Vec<Vec<(String, String, PartStatus)>> = Vec::new();
+        let deadline = Instant::now() + PAINT_TIMEOUT;
+        loop {
+            while let Ok(envelope) = self.events.try_recv() {
+                if let AgentEvent::ToolParts { id, parts } = envelope.event
+                    && id == BATCH_ID
+                {
+                    history.push(
+                        parts
+                            .into_iter()
+                            .map(|p| (p.id, p.name, p.status))
+                            .collect(),
+                    );
+                }
+            }
+            let matched = history.last().is_some_and(|last| {
+                last.iter()
+                    .map(|(id, name, status)| (id.as_str(), name.as_str(), *status))
+                    .eq(want.iter().copied())
+            });
+            if matched {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "parts never became {want:?}, history: {history:?}"
+            );
+            thread::sleep(PAINT_POLL_INTERVAL);
+        }
     }
 
     /// The final reply of a moved batch, as its task tab gets it.
@@ -1779,7 +1797,7 @@ fn a_background_child_moves_the_batch_once_the_rest_finished() {
 /// A part keeps the id of its place in the batch, so a subagent child, which
 /// is a task of its own and no part, leaves the other ids alone.
 #[test]
-fn batch_parts_keep_their_place_and_leave_subagents_out() {
+fn batch_parts_keep_their_place_and_subagents_report_by_session() {
     let (mut batch, call) = MovableBatch::start(json!([
         { "tool": HOOKED_TOOL, "parameters": { "tag": "agent", "subagent": true } },
         { "tool": EDIT_TOOL, "parameters": { "tag": "quick" } },
@@ -1789,14 +1807,17 @@ fn batch_parts_keep_their_place_and_leave_subagents_out() {
         batch.wait_parked(tag);
     }
     batch.release("quick");
+    // The subagent's part names its session, so its status row lands on the
+    // session's own tab; the bash children keep their place ids.
     batch.wait_parts(&[
+        ("session-agent", "agent", PartStatus::Working),
         ("2", EDIT_TOOL, PartStatus::Done),
         ("3", "slow", PartStatus::Working),
     ]);
-
     batch.release("agent");
     batch.release("slow");
     batch.wait_parts(&[
+        ("session-agent", "agent", PartStatus::Done),
         ("2", EDIT_TOOL, PartStatus::Done),
         ("3", "slow", PartStatus::Done),
     ]);

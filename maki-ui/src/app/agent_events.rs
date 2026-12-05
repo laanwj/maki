@@ -61,11 +61,13 @@ fn fill_missing_subagent_info(chat: &mut Chat, info: &SubagentInfo) {
     // transcript already opens with the prompt.
     if chat.control.is_none() {
         chat.control = Some(Arc::clone(&info.control));
-        if let Some(prompt) = &info.prompt
-            && !chat.has_user_message()
-        {
-            chat.push_user_message(prompt);
-        }
+    }
+    // A chat whose control came at its birth still has no prompt on screen,
+    // so the first info carrying one lands it, whatever named the chat first.
+    if let Some(prompt) = &info.prompt
+        && !chat.has_user_message()
+    {
+        chat.push_user_message(prompt);
     }
     if chat.model_id.is_none() {
         chat.model_id.clone_from(&info.model);
@@ -554,6 +556,25 @@ impl App {
         let idx = self.resolve_or_create_chat(info, &Some(plugin));
         if !known {
             self.chats[idx].idle = true;
+        }
+        // The birth can land after the call already reported the session as a
+        // part; the held report routes now that the chat exists.
+        if let Some(call) = &info.parent_call {
+            self.sync_parts(call);
+        }
+    }
+
+    /// A session a call opened submitted its first prompt: the task left the
+    /// queue and is running, whenever its first answer arrives on a slow
+    /// endpoint. A chat that already ran, or ended, keeps what it has.
+    pub(crate) fn launch_task(&mut self, id: &str) {
+        if let Ok(idx) = self.chat_of_task(id)
+            && self.chats[idx].plugin.is_some()
+            && !self.chats[idx].ran
+            && !self.chats[idx].is_finished()
+        {
+            self.chats[idx].ran = true;
+            self.chats[idx].idle = false;
         }
     }
 }

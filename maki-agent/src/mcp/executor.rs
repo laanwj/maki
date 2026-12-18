@@ -13,6 +13,7 @@ pub const CALL_META_KEY: &str = "maki.call";
 pub const CALL_ROUTE_META_KEY: &str = "maki.route";
 pub const CALL_EVENTS_META_KEY: &str = "maki.events";
 pub const WORKSPACE_METHOD: &str = "maki.workspace";
+pub const UPDATE_DOWNSTREAM_METHOD: &str = "maki.update_downstream";
 pub const TOOL_OUTPUT_NOTIFICATION_METHOD: &str = "maki.tool_output";
 pub const TOOL_PROGRESS_NOTIFICATION_METHOD: &str = "maki.tool_progress";
 pub const LOG_NOTIFICATION_METHOD: &str = "maki.log";
@@ -25,6 +26,15 @@ pub struct WorkspaceResult {
     pub cwd: String,
 }
 
+/// Params for maki/update_downstream: the full list of enabled downstream
+/// stdio servers the executor should run. The executor replaces its entire
+/// downstream configuration with this list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateDownstreamParams {
+    pub servers: Vec<super::push::StdioServerPush>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LogPayload {
@@ -35,6 +45,19 @@ pub struct LogPayload {
 #[serde(deny_unknown_fields)]
 pub struct ExecutorToolPolicy {
     pub audiences: u8,
+    /// Whether this tool enters the model's tool array upfront. Defaults to
+    /// true for backward compatibility with executors that only set audiences.
+    #[serde(default = "default_true")]
+    pub always_load: bool,
+    /// Whether this tool can be deferred behind tool_search. Defaults to
+    /// false for backward compatibility (builtin executor tools are never
+    /// deferred).
+    #[serde(default)]
+    pub deferrable: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl ExecutorToolPolicy {

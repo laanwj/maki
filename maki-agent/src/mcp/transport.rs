@@ -53,7 +53,7 @@ use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, broadcast, mpsc};
 use tokio::time::{sleep, timeout};
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, info, warn};
@@ -609,6 +609,11 @@ impl Drop for LogSubscription {
 pub struct ClientHandler {
     info: ClientConfig,
     notifications: Arc<NotificationHub>,
+    /// Fires when the server sends `notifications/tools/list_changed`.
+    /// Only set for the executor connection; the matching receiver is taken
+    /// by `Connection` at construction.
+    tools_changed_tx: Option<broadcast::Sender<()>>,
+    tools_changed_rx: Arc<Mutex<Option<broadcast::Receiver<()>>>>,
 }
 
 impl RmcpClientHandler for ClientHandler {
@@ -645,6 +650,13 @@ impl RmcpClientHandler for ClientHandler {
         }
     }
 
+    async fn on_tool_list_changed(&self, _context: NotificationContext<RoleClient>) {
+        if let Some(tx) = &self.tools_changed_tx {
+            // Lag is fine: the manager refreshes and reads the latest state.
+            let _ = tx.send(());
+        }
+    }
+
     async fn on_progress(
         &self,
         params: ProgressNotificationParam,
@@ -664,6 +676,17 @@ impl RmcpClientHandler for ClientHandler {
 
     fn get_info(&self) -> ClientConfig {
         self.info.clone()
+    }
+}
+
+impl ClientHandler {
+    /// Takes the tools-changed receiver, leaving `None` behind. Called once
+    /// by `Connection` at construction; subsequent calls return `None`.
+    fn take_tools_changed_rx(&self) -> Option<broadcast::Receiver<()>> {
+        self.tools_changed_rx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     }
 }
 
@@ -713,6 +736,24 @@ pub trait McpTransport: Send + Sync {
     fn child_pids(&self) -> Vec<u32> {
         Vec::new()
     }
+    /// Replaces the executor's downstream stdio MCP servers. Only meaningful
+    /// on the executor socket connection; other transports return an error.
+    fn update_downstream<'a>(
+        &'a self,
+        _servers: Vec<super::push::StdioServerPush>,
+    ) -> BoxFuture<'a, Result<(), McpError>> {
+        Box::pin(async {
+            Err(McpError::Config(
+                "update_downstream is only supported on the executor connection".into(),
+            ))
+        })
+    }
+    /// Takes the receiver for `notifications/tools/list_changed` from the
+    /// server. Only the executor connection has one; all others return `None`.
+    /// Subsequent calls on the same transport return `None`.
+    fn take_tools_changed_rx(&self) -> Option<broadcast::Receiver<()>> {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -740,6 +781,10 @@ pub struct Connection {
     startup_timeout: Duration,
     executor: bool,
     process: Option<StdioProcess>,
+    /// Receiver for `notifications/tools/list_changed` from the server.
+    /// Only set for the executor connection; taken by the manager via
+    /// `McpTransport::take_tools_changed_rx`.
+    tools_changed_rx: Mutex<Option<broadcast::Receiver<()>>>,
 }
 
 struct StdioProcess {
@@ -868,6 +913,7 @@ pub async fn connect_with_push(
         }
     })
     .await?;
+    let tools_changed_rx = service.service().take_tools_changed_rx();
     Ok(Connection {
         name: Arc::from(name),
         peer: service.peer().clone(),
@@ -877,6 +923,7 @@ pub async fn connect_with_push(
         startup_timeout: config.startup_timeout,
         executor: config.name == EXECUTOR_SERVER_NAME,
         process,
+        tools_changed_rx: Mutex::new(tools_changed_rx),
     })
 }
 
@@ -1120,6 +1167,33 @@ impl Connection {
         Ok(workspace.cwd)
     }
 
+    /// Replaces the executor's downstream stdio MCP servers. Used for dynamic
+    /// toggling: the brain sends the full list of enabled stdio servers and
+    /// the executor hot-swaps its downstream manager.
+    async fn update_downstream_inner(
+        &self,
+        servers: Vec<super::push::StdioServerPush>,
+    ) -> Result<(), McpError> {
+        let params = super::executor::UpdateDownstreamParams { servers };
+        let request = ClientRequest::CustomRequest(CustomRequest::new(
+            super::executor::UPDATE_DOWNSTREAM_METHOD,
+            Some(serde_json::to_value(&params).map_err(|e| {
+                McpError::Config(format!("serialize update_downstream params: {e}"))
+            })?),
+        ));
+        match self.send(request).await? {
+            ServerResult::CustomResult(_) => Ok(()),
+            other => {
+                reparse::<Value>(
+                    &self.name,
+                    super::executor::UPDATE_DOWNSTREAM_METHOD,
+                    &other,
+                )?;
+                Ok(())
+            }
+        }
+    }
+
     /// rmcp's typed requests turn a reply they can't parse into a bare
     /// "unexpected response", so this hands back the raw result for
     /// [`reparse`].
@@ -1182,6 +1256,20 @@ impl McpTransport for Connection {
 
     fn notification_hub(&self) -> Option<Arc<NotificationHub>> {
         Some(self.notification_hub())
+    }
+
+    fn update_downstream<'a>(
+        &'a self,
+        servers: Vec<super::push::StdioServerPush>,
+    ) -> BoxFuture<'a, Result<(), McpError>> {
+        Box::pin(async move { self.update_downstream_inner(servers).await })
+    }
+
+    fn take_tools_changed_rx(&self) -> Option<broadcast::Receiver<()>> {
+        self.tools_changed_rx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     }
 
     fn list_resources(&self) -> BoxFuture<'_, Result<Vec<Resource>, McpError>> {
@@ -1258,9 +1346,20 @@ fn client_handler(push: Option<&ExecutorPush>) -> Result<ClientHandler, McpError
         );
         config.meta = Some(RequestMetaObject::from(meta));
     }
+    // Only the executor connection needs tools/list_changed forwarding.
+    // The broadcast sender stays in the handler; the receiver is taken by
+    // Connection at construction and exposed through McpTransport.
+    let (tools_changed_tx, tools_changed_rx) = if push.is_some() {
+        let (tx, rx) = broadcast::channel(16);
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
     Ok(ClientHandler {
         info: config,
         notifications: Arc::new(NotificationHub::default()),
+        tools_changed_tx,
+        tools_changed_rx: Arc::new(Mutex::new(tools_changed_rx)),
     })
 }
 

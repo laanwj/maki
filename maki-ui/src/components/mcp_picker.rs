@@ -19,6 +19,9 @@ fn build_entries(infos: &[McpServerInfo]) -> (Vec<McpEntry>, Vec<bool>) {
                 McpServerStatus::Connecting => {
                     format!("{} \u{00b7} connecting\u{2026}", info.transport_kind)
                 }
+                McpServerStatus::Running if info.delegated => {
+                    format!("{} \u{00b7} via executor", info.transport_kind)
+                }
                 McpServerStatus::Running => {
                     let mut parts = vec![info.transport_kind.to_string()];
                     if info.tool_count > 0 {
@@ -189,6 +192,7 @@ mod tests {
                     url: None,
                     oauth: None,
                     ca_file: None,
+                    delegated: false,
                 },
                 McpServerInfo {
                     name: "github".into(),
@@ -200,6 +204,7 @@ mod tests {
                     url: None,
                     oauth: None,
                     ca_file: None,
+                    delegated: false,
                 },
             ],
             prompts: vec![],

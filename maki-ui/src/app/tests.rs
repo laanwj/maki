@@ -6219,6 +6219,7 @@ fn mcp_toggle_dispatches_action() {
                 url: None,
                 oauth: None,
                 ca_file: None,
+                delegated: false,
             }],
             prompts: vec![],
             pids: vec![],

@@ -127,6 +127,9 @@ pub struct McpServerInfo {
     pub url: Option<String>,
     pub oauth: Option<OauthClientConfig>,
     pub ca_file: Option<PathBuf>,
+    /// True when this server is delegated to the executor in split mode.
+    /// The brain shows it for UI/toggle purposes but never connects locally.
+    pub delegated: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -294,6 +297,7 @@ impl McpConfig {
                     },
                     // The raw path is not resolved yet, and OAuth only starts from published infos.
                     ca_file: None,
+                    delegated: false,
                 }
             })
             .collect()

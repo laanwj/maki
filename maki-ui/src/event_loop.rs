@@ -3563,10 +3563,16 @@ mod tests {
                     .to_path_buf(),
             },
         };
-        let handle = mcp::start_with_config(mcp::config::McpConfig {
-            mcp: std::collections::HashMap::from_iter([(mcp::EXECUTOR_SERVER_NAME.into(), raw)]),
-            ..Default::default()
-        })
+        let handle = mcp::start_with_config(
+            mcp::config::McpConfig {
+                mcp: std::collections::HashMap::from_iter([(
+                    mcp::EXECUTOR_SERVER_NAME.into(),
+                    raw,
+                )]),
+                ..Default::default()
+            },
+            false,
+        )
         .unwrap();
         let first_peer = accept_raw_executor(&listener).await;
         handle.ready().await;

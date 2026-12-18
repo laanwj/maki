@@ -45,7 +45,7 @@ use maki_storage::paths::expand_tilde;
 use rmcp::model::{ErrorCode, Prompt, PromptArgument, Resource, ResourceContents, Tool};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{broadcast, oneshot, watch};
 use tokio::task::{JoinSet, spawn_blocking};
 use tokio::time::{sleep, timeout};
 use tracing::{info, warn};
@@ -129,6 +129,8 @@ struct McpToolDef {
     description: String,
     input_schema: Value,
     audience: ToolAudience,
+    always_load: bool,
+    deferrable: bool,
 }
 
 struct McpPromptDef {
@@ -175,6 +177,12 @@ struct ServerEntry {
     transport: Option<Arc<dyn McpTransport>>,
     tools: Vec<McpToolDef>,
     prompts: Vec<McpPromptDef>,
+    /// True for stdio servers delegated to the executor in split mode.
+    /// The brain keeps the entry for UI visibility but never connects locally.
+    delegated: bool,
+    /// The mcp.toml `enabled` value. Separate from `status` because delegated
+    /// entries always show `Disabled` status (the brain never connects).
+    config_enabled: bool,
 }
 
 impl ServerEntry {
@@ -195,10 +203,11 @@ impl ServerEntry {
             tool_infos,
             prompt_infos,
         } = result;
+        let reserved_executor = is_executor(&self.name);
+        let server_always_load = self.config.as_ref().is_some_and(|c| c.always_load);
         self.tools = tool_infos
             .into_iter()
             .filter(|info| {
-                let reserved_executor = is_executor(&self.name);
                 let valid_name = if reserved_executor {
                     is_valid_executor_tool_name(&info.name)
                 } else {
@@ -225,12 +234,22 @@ impl ServerEntry {
             .map(|info| {
                 let qualified_name = intern(published_tool_name(&self.name, &info.name));
                 let audience = tool_audience(&self.name, &qualified_name, &info);
+                let (always_load, deferrable) = if reserved_executor {
+                    match executor::ExecutorToolPolicy::from_tool(&info) {
+                        Ok(Some(policy)) => (policy.always_load, policy.deferrable),
+                        _ => (true, false),
+                    }
+                } else {
+                    (server_always_load, true)
+                };
                 McpToolDef {
                     qualified_name,
                     raw_name: info.name.into_owned(),
                     description: info.description.unwrap_or_default().into_owned(),
                     input_schema: Value::Object(Arc::unwrap_or_clone(info.input_schema)),
                     audience,
+                    always_load,
+                    deferrable,
                 }
             })
             .collect();
@@ -249,6 +268,10 @@ struct McpManagerInner {
     entries: Vec<ServerEntry>,
     generation: u64,
     executor_push: Option<push::ExecutorPush>,
+    /// Receiver for `notifications/tools/list_changed` from the executor.
+    /// Taken from the executor transport after it connects; refreshed on
+    /// reconnect. `None` when not in split mode or before the executor connects.
+    tools_changed_rx: Option<broadcast::Receiver<()>>,
 }
 
 #[derive(Default)]
@@ -265,16 +288,19 @@ fn is_executor(name: &str) -> bool {
 }
 
 fn is_executor_core(server: &str, qualified_name: &str) -> bool {
-    is_executor(server) && !qualified_name.contains(SEPARATOR)
+    is_executor(server)
+        && !qualified_name.contains(SEPARATOR)
+        && !qualified_name.contains(WIRE_SEPARATOR)
 }
 
 fn tool_audience(server: &str, qualified_name: &str, info: &Tool) -> ToolAudience {
-    if !is_executor_core(server, qualified_name) {
+    if !is_executor(server) {
         return ToolAudience::all();
     }
     match executor::ExecutorToolPolicy::from_tool(info) {
         Ok(Some(policy)) => ToolAudience::from_bits_truncate(policy.audiences),
-        Ok(None) => ToolAudience::MODEL,
+        Ok(None) if is_executor_core(server, qualified_name) => ToolAudience::MODEL,
+        Ok(None) => ToolAudience::all(),
         Err(error) => {
             warn!(tool = %qualified_name, %error, "invalid executor tool audience");
             ToolAudience::empty()
@@ -299,6 +325,18 @@ struct ToolDescriptor {
     executor_core: bool,
     audience: ToolAudience,
     definition: Value,
+}
+
+/// Public view of a tool descriptor for re-publishing through another MCP
+/// server (the executor exposing downstream stdio servers' tools).
+#[derive(Debug, Clone)]
+pub struct PublishedTool {
+    pub wire_name: String,
+    pub description: String,
+    pub input_schema: Value,
+    pub audience_bits: u8,
+    pub always_load: bool,
+    pub deferrable: bool,
 }
 
 impl ToolDescriptor {
@@ -905,6 +943,28 @@ impl McpHandle {
         })
     }
 
+    /// Returns the data needed to re-publish this manager's tools through
+    /// another MCP server. Used by the executor to expose downstream stdio
+    /// servers' tools through its own tools/list endpoint.
+    pub fn published_tools(&self) -> Vec<PublishedTool> {
+        let index = self.index.load();
+        index
+            .descriptors
+            .iter()
+            .map(|d| PublishedTool {
+                wire_name: d.wire_name().to_owned(),
+                description: d.definition["description"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                input_schema: d.definition["input_schema"].clone(),
+                audience_bits: d.audience.bits(),
+                always_load: d.always_load,
+                deferrable: d.deferrable,
+            })
+            .collect()
+    }
+
     pub async fn call_tool(
         &self,
         qualified_name: &str,
@@ -1088,7 +1148,7 @@ pub async fn start(
     tracing::info!(cwd = %cwd.display(), "starting MCP");
     let cwd = cwd.to_owned();
     let (config, config_errors) = blocking(move || load_config(&cwd, project_config)).await;
-    (start_with_config(config), config_errors)
+    (start_with_config(config, false), config_errors)
 }
 
 /// `start` for callers with no frame to protect, who want the tools up front.
@@ -1116,8 +1176,8 @@ pub fn split_declaration(
     let Some(socket) = prepare_executor_socket(&mut mcp, cli_socket)? else {
         return Ok(None);
     };
-    reject_split_stdio(&mcp)?;
-    let push = push::build(config, project_config.is_trusted())?;
+    let mut push = push::build(config, project_config.is_trusted())?;
+    push.mcp_servers = push::build_mcp_servers(&mcp)?;
     let mut mcp_origins: Vec<String> = mcp
         .origins
         .iter()
@@ -1231,7 +1291,7 @@ pub async fn executor_ready(handle: &McpHandle, bounded_timeout: Duration) -> Re
 }
 
 /// Starts the brain side of a declared split. HTTP/OAuth servers remain owned
-/// by the brain; stdio servers are rejected before any connection is made.
+/// by the brain; stdio servers are marked as delegated to the executor.
 pub async fn start_brain(
     cwd: &Path,
     project_config: ProjectConfig,
@@ -1243,34 +1303,13 @@ pub async fn start_brain(
         .await
         .expect("MCP config load panicked");
     let Some(_) = prepare_executor_socket(&mut config, socket_override)? else {
-        return Ok((start_with_config(config), errors));
+        return Ok((start_with_config(config, false), errors));
     };
-    reject_split_stdio(&config)?;
     if let Some(entry) = config.mcp.get_mut(EXECUTOR_SERVER_NAME) {
         entry.always_load = true;
     }
     config.executor_push = push;
-    Ok((start_with_config(config), errors))
-}
-
-fn reject_split_stdio(config: &McpConfig) -> Result<(), McpError> {
-    let mut stdio_names: Vec<String> = config
-        .mcp
-        .iter()
-        .filter(|(name, entry)| {
-            name.as_str() != EXECUTOR_SERVER_NAME
-                && matches!(entry.transport, RawTransport::Stdio(_))
-        })
-        .map(|(name, _)| name.clone())
-        .collect();
-    stdio_names.sort();
-    if stdio_names.is_empty() {
-        return Ok(());
-    }
-    Err(McpError::Config(format!(
-        "stdio MCP servers are not supported in split mode ({}); use HTTP instead",
-        stdio_names.join(", ")
-    )))
+    Ok((start_with_config(config, true), errors))
 }
 
 /// `start_connected` semantics for ordinary servers, with an executor failure
@@ -1318,17 +1357,17 @@ pub async fn start_with_extra(
             }
         }
     }
-    (start_with_config(config), config_errors)
+    (start_with_config(config, false), config_errors)
 }
 
-pub fn start_with_config(config: McpConfig) -> Option<McpHandle> {
+pub fn start_with_config(config: McpConfig, split_mode: bool) -> Option<McpHandle> {
     if config.is_empty() {
         tracing::info!("no MCP servers configured, skipping");
         return None;
     }
 
     let defer_tools = config.defer_tools.unwrap_or(DEFAULT_DEFER_TOOLS);
-    let inner = parse_entries(config);
+    let inner = parse_entries(config, split_mode);
 
     let snapshot = Arc::new(ArcSwap::from_pointee(McpSnapshot::default()));
     let index: Arc<ArcSwap<ToolIndex>> = Arc::new(ArcSwap::from_pointee(ToolIndex::default()));
@@ -1355,6 +1394,8 @@ pub fn start_with_config(config: McpConfig) -> Option<McpHandle> {
 enum Step {
     Connected(usize, Result<StartResult, McpError>),
     Command(McpCommand),
+    /// The executor sent `notifications/tools/list_changed`.
+    ToolsChanged,
     /// Every handle is gone.
     Closed,
 }
@@ -1375,6 +1416,9 @@ async fn run(
     let mut ack: Option<oneshot::Sender<()>> = None;
     loop {
         release_ready(&inner, &mut ready);
+        // Take the tools-changed receiver out of `inner` so the select can
+        // borrow it without conflicting with the command-handling branches.
+        let mut tools_changed_rx = inner.tools_changed_rx.take();
         // A connect result that lands as the last command handle goes must
         // still be recorded, so the transport it carries is not dropped.
         let step = tokio::select! {
@@ -1387,7 +1431,17 @@ async fn run(
                 }
             } => connected,
             cmd = cmd_rx.recv() => cmd.map_or(Step::Closed, Step::Command),
+            _ = async {
+                match &mut tools_changed_rx {
+                    Some(rx) => match rx.recv().await {
+                        Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => Some(()),
+                        Err(broadcast::error::RecvError::Closed) => None,
+                    },
+                    None => pending().await,
+                }
+            }, if tools_changed_rx.is_some() => Step::ToolsChanged,
         };
+        inner.tools_changed_rx = tools_changed_rx;
 
         match step {
             Step::Connected(i, result) => {
@@ -1396,6 +1450,21 @@ async fn run(
                 // kills the transport it carries.
                 if inner.entries[i].status == McpServerStatus::Connecting {
                     let _ = apply_start_result(&mut inner.entries[i], result, "start");
+                    // Subscribe to tools/list_changed from the executor.
+                    if inner.entries[i].name == EXECUTOR_SERVER_NAME {
+                        inner.tools_changed_rx = inner.entries[i]
+                            .transport
+                            .as_ref()
+                            .and_then(|t| t.take_tools_changed_rx());
+                    }
+                }
+            }
+            Step::ToolsChanged => {
+                // The executor's downstream tool set changed; re-list.
+                // refresh_server installs a new transport and updates
+                // inner.tools_changed_rx with its receiver.
+                if let Err(e) = refresh_server(&mut inner, EXECUTOR_SERVER_NAME).await {
+                    warn!(error = %e, "failed to refresh executor after tools/list_changed");
                 }
             }
             Step::Command(McpCommand::Toggle { server, enabled }) => {
@@ -1445,7 +1514,63 @@ fn release_ready(inner: &McpManagerInner, ready: &mut Option<watch::Sender<()>>)
     );
 }
 
+/// Sends the current set of enabled stdio servers to the executor, replacing
+/// its downstream configuration. Used for dynamic toggling in split mode.
+async fn push_downstream_update(inner: &McpManagerInner) -> Result<(), McpError> {
+    let Some(executor_entry) = inner
+        .entries
+        .iter()
+        .find(|e| e.name == EXECUTOR_SERVER_NAME)
+    else {
+        return Ok(());
+    };
+    let Some(transport) = executor_entry.transport.as_ref() else {
+        return Ok(());
+    };
+
+    let mut servers = Vec::new();
+    for entry in &inner.entries {
+        if entry.name == EXECUTOR_SERVER_NAME || !entry.config_enabled {
+            continue;
+        }
+        let Some(config) = entry.config.as_ref() else {
+            continue;
+        };
+        let Transport::Stdio {
+            program,
+            args,
+            environment,
+        } = &config.transport
+        else {
+            continue;
+        };
+        let mut command = vec![program.clone()];
+        command.extend(args.iter().cloned());
+        servers.push(push::StdioServerPush {
+            name: entry.name.clone(),
+            command,
+            environment: environment
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            enabled: entry.config_enabled,
+            timeout_ms: config.timeout.as_millis() as u64,
+            startup_timeout_ms: Some(config.startup_timeout.as_millis() as u64),
+            always_load: config.always_load,
+        });
+    }
+    servers.sort_by(|a, b| a.name.cmp(&b.name));
+
+    transport.update_downstream(servers).await
+}
+
 async fn handle_toggle(inner: &mut McpManagerInner, server_name: &str, enabled: bool) {
+    let is_delegated = inner
+        .entries
+        .iter()
+        .find(|e| e.name == server_name)
+        .is_some_and(|e| e.delegated);
+
     if server_name != executor::EXECUTOR_SERVER_NAME
         && let Some(path) = inner
             .entries
@@ -1463,7 +1588,27 @@ async fn handle_toggle(inner: &mut McpManagerInner, server_name: &str, enabled: 
         }
     }
 
-    if enabled {
+    // Update the tracked config enabled state and status.
+    if let Some(entry) = inner.entries.iter_mut().find(|e| e.name == server_name) {
+        entry.config_enabled = enabled;
+        if entry.delegated {
+            entry.status = if enabled {
+                McpServerStatus::Running
+            } else {
+                McpServerStatus::Disabled
+            };
+        }
+    }
+
+    if is_delegated {
+        // Delegated stdio servers are managed by the executor. Push the
+        // updated downstream configuration instead of connecting locally.
+        // The executor sends tools/list_changed; the brain refreshes via
+        // the NotificationHub subscription in the run loop.
+        if let Err(e) = push_downstream_update(inner).await {
+            warn!(server = %server_name, error = %e, "failed to push downstream update");
+        }
+    } else if enabled {
         if let Err(e) = refresh_server(inner, server_name).await {
             warn!(server = %server_name, error = %e, "MCP server refresh failed");
         }
@@ -1482,6 +1627,22 @@ async fn handle_reconnect(inner: &mut McpManagerInner, server_name: &str) {
         warn!(server = server_name, "reconnect for unknown server");
         return;
     };
+    if entry.delegated {
+        // Delegated servers restart via the executor's downstream manager.
+        // The executor sends tools/list_changed; the run loop refreshes.
+        if !entry.config_enabled {
+            info!(
+                server = server_name,
+                "ignoring reconnect for disabled delegated server"
+            );
+            return;
+        }
+        if let Err(e) = push_downstream_update(inner).await {
+            warn!(server = %server_name, error = %e, "failed to push downstream update");
+        }
+        info!(server = server_name, "delegated MCP reconnect complete");
+        return;
+    }
     if entry.status == McpServerStatus::Disabled {
         info!(
             server = server_name,
@@ -1529,6 +1690,13 @@ async fn refresh_server(inner: &mut McpManagerInner, server_name: &str) -> Resul
         .flatten();
     let result = start_server_with_push(&config, executor_push.as_ref()).await;
     apply_start_result(&mut inner.entries[idx], result, "refresh")?;
+    // A refreshed executor transport carries a fresh tools-changed receiver.
+    if server_name == EXECUTOR_SERVER_NAME {
+        inner.tools_changed_rx = inner.entries[idx]
+            .transport
+            .as_ref()
+            .and_then(|t| t.take_tools_changed_rx());
+    }
     info!(
         server = server_name,
         tools = inner.entries[idx].tools.len(),
@@ -1594,7 +1762,7 @@ async fn start_server_with_push(
     })
 }
 
-fn parse_entries(config: McpConfig) -> McpManagerInner {
+fn parse_entries(config: McpConfig, split_mode: bool) -> McpManagerInner {
     let executor_push = config.executor_push.clone();
     let origins = config.origins;
     let mut entries = Vec::with_capacity(config.mcp.len());
@@ -1603,8 +1771,20 @@ fn parse_entries(config: McpConfig) -> McpManagerInner {
         let transport_kind = transport_kind(&raw.transport);
         let origin = origins.get(&name).cloned().unwrap_or_default();
         let disabled = !raw.enabled;
+        let delegated = split_mode
+            && name != EXECUTOR_SERVER_NAME
+            && matches!(raw.transport, RawTransport::Stdio(_));
+        let config_enabled = raw.enabled;
         let (config, status) = match parse_server(name.clone(), raw, &origin) {
             Ok(sc) if disabled => (Some(sc), McpServerStatus::Disabled),
+            Ok(sc) if delegated => {
+                let status = if config_enabled {
+                    McpServerStatus::Running
+                } else {
+                    McpServerStatus::Disabled
+                };
+                (Some(sc), status)
+            }
             Ok(sc) => (Some(sc), McpServerStatus::Connecting),
             Err(e) => {
                 warn!(server = %name, error = %e, "invalid MCP server config");
@@ -1620,6 +1800,8 @@ fn parse_entries(config: McpConfig) -> McpManagerInner {
             transport: None,
             tools: Vec::new(),
             prompts: Vec::new(),
+            delegated,
+            config_enabled,
         });
     }
 
@@ -1631,6 +1813,7 @@ fn parse_entries(config: McpConfig) -> McpManagerInner {
         entries,
         generation: 0,
         executor_push,
+        tools_changed_rx: None,
     }
 }
 
@@ -1644,7 +1827,7 @@ fn spawn_connects(
         .entries
         .iter()
         .enumerate()
-        .filter(|(_, e)| e.status == McpServerStatus::Connecting)
+        .filter(|(_, e)| e.status == McpServerStatus::Connecting && !e.delegated)
         .filter_map(|(i, e)| e.config.clone().map(|c| (i, c)))
         .map(|(i, config)| {
             let tx = tx.clone();
@@ -1706,8 +1889,6 @@ fn publish(inner: &McpManagerInner, index: &ArcSwap<ToolIndex>, snapshot: &ArcSw
             && entry.status != McpServerStatus::Disabled
         {
             transports.insert(Arc::from(entry.name.as_str()), Arc::clone(transport));
-            let executor = is_executor(&entry.name);
-            let always_load = executor || entry.config.as_ref().is_some_and(|c| c.always_load);
             for t in &entry.tools {
                 tools.insert(
                     Arc::clone(&t.qualified_name),
@@ -1721,8 +1902,8 @@ fn publish(inner: &McpManagerInner, index: &ArcSwap<ToolIndex>, snapshot: &ArcSw
                     executor_core: is_executor_core(&entry.name, &t.qualified_name),
                     audience: t.audience,
                     qualified_name: Arc::clone(&t.qualified_name),
-                    always_load,
-                    deferrable: !executor,
+                    always_load: t.always_load,
+                    deferrable: t.deferrable,
                     definition: json!({
                         "name": wire_tool_name(&t.qualified_name),
                         "description": t.description,
@@ -1753,6 +1934,7 @@ fn publish(inner: &McpManagerInner, index: &ArcSwap<ToolIndex>, snapshot: &ArcSw
             url,
             oauth,
             ca_file,
+            delegated: entry.delegated,
         });
     }
 
@@ -1898,14 +2080,19 @@ pub mod test_support {
                     description: (*description).into(),
                     input_schema: json!({}),
                     audience: ToolAudience::MODEL,
+                    always_load: false,
+                    deferrable: true,
                 })
                 .collect(),
             prompts: Vec::new(),
+            delegated: false,
+            config_enabled: true,
         };
         let inner = McpManagerInner {
             entries: vec![entry],
             generation: 0,
             executor_push: None,
+            tools_changed_rx: None,
         };
         let index = Arc::new(ArcSwap::from_pointee(ToolIndex::default()));
         let snapshot = Arc::new(ArcSwap::from_pointee(McpSnapshot::default()));
@@ -1950,14 +2137,19 @@ pub mod test_support {
                     description: (*description).into(),
                     input_schema: json!({}),
                     audience: ToolAudience::MODEL,
+                    always_load: false,
+                    deferrable: true,
                 })
                 .collect(),
             prompts: Vec::new(),
+            delegated: false,
+            config_enabled: true,
         };
         let inner = McpManagerInner {
             entries: vec![entry],
             generation: 0,
             executor_push: None,
+            tools_changed_rx: None,
         };
         let index = Arc::new(ArcSwap::from_pointee(ToolIndex::default()));
         let snapshot = Arc::new(ArcSwap::from_pointee(McpSnapshot::default()));
@@ -1993,6 +2185,8 @@ pub mod test_support {
                 description: qualified.into(),
                 input_schema: json!({}),
                 audience: ToolAudience::MODEL,
+                always_load: false,
+                deferrable: true,
             });
             self.inner.generation += 1;
             publish(&self.inner, &self.index, &self.snapshot);
@@ -2216,6 +2410,7 @@ mod tests {
             entries: vec![entry],
             generation: 0,
             executor_push: None,
+            tools_changed_rx: None,
         };
         let handle = McpHandle::for_test(unbounded_channel().0);
         publish(&inner, &handle.index, &handle.snapshot);
@@ -2365,8 +2560,12 @@ mod tests {
                 description: String::new(),
                 input_schema: json!({}),
                 audience: ToolAudience::MODEL,
+                always_load: false,
+                deferrable: true,
             }],
             prompts: Vec::new(),
+            delegated: false,
+            config_enabled: true,
         }
     }
 
@@ -2398,6 +2597,7 @@ mod tests {
             entries,
             generation: 0,
             executor_push: None,
+            tools_changed_rx: None,
         };
         let index = Arc::new(ArcSwap::from_pointee(ToolIndex::default()));
         let snapshot = Arc::new(ArcSwap::from_pointee(McpSnapshot::default()));
@@ -2471,7 +2671,7 @@ mod tests {
             ("alpha", stdio_raw(&["a"])),
             ("mid", stdio_raw(&["m"])),
         ]);
-        let inner = parse_entries(config);
+        let inner = parse_entries(config, false);
         let names: Vec<&str> = inner.entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, vec!["alpha", "mid", "zeta"]);
     }
@@ -2485,7 +2685,7 @@ mod tests {
             ca_file: Some(MISSING_CA_FILE.into()),
         }));
         raw.enabled = false;
-        let inner = parse_entries(make_config(vec![("srv", raw)]));
+        let inner = parse_entries(make_config(vec![("srv", raw)]), false);
         assert_eq!(inner.entries[0].status, McpServerStatus::Disabled);
     }
 
@@ -2494,6 +2694,9 @@ mod tests {
         raw.always_load = true;
         let mut entry = fake_entry(name, transport);
         entry.config = Some(parse_server(name.into(), raw, Path::new("")).unwrap());
+        for tool in &mut entry.tools {
+            tool.always_load = true;
+        }
         entry
     }
 
@@ -2557,6 +2760,9 @@ mod tests {
             let mut raw = stdio_raw(&["echo"]);
             raw.always_load = true;
             late.config = Some(parse_server("late".into(), raw, Path::new("")).unwrap());
+            for tool in &mut late.tools {
+                tool.always_load = true;
+            }
         }
         inner.entries.push(late);
         publish(&inner, &handle.index, &handle.snapshot);
@@ -2703,6 +2909,8 @@ mod tests {
                 description: String::new(),
                 input_schema: json!({}),
                 audience: ToolAudience::MODEL,
+                always_load: false,
+                deferrable: true,
             })
             .collect();
         let (_inner, handle) = setup(vec![entry]);
@@ -2739,6 +2947,8 @@ mod tests {
             description: description.into(),
             input_schema: schema,
             audience: ToolAudience::MODEL,
+            always_load: false,
+            deferrable: true,
         }
     }
 
@@ -3065,7 +3275,7 @@ mod tests {
     /// typed during startup must not ship before the servers settle.
     #[tokio::test]
     async fn ready_settles_every_server_status() {
-        assert!(start_with_config(McpConfig::default()).is_none());
+        assert!(start_with_config(McpConfig::default(), false).is_none());
 
         let mut disabled = stdio_raw(&["unused-disabled-cmd"]);
         disabled.enabled = false;
@@ -3074,7 +3284,7 @@ mod tests {
             ("unparseable-srv", stdio_raw(&[])),
             ("unspawnable-srv", stdio_raw(&[MISSING_PROGRAM])),
         ]);
-        let handle = start_with_config(config).unwrap();
+        let handle = start_with_config(config, false).unwrap();
         handle.ready().await;
 
         let infos = handle.reader().load().infos.clone();
@@ -3099,7 +3309,7 @@ mod tests {
     async fn shutdown_preempts_an_in_flight_connect() {
         const BLOCKED: &str = "shutdown must not wait for an in-flight connect";
         let config = make_config(vec![("slow-srv", stdio_raw(&["sleep", "60"]))]);
-        let handle = start_with_config(config).unwrap();
+        let handle = start_with_config(config, false).unwrap();
         let started = Instant::now();
         handle.shutdown().await;
         assert!(started.elapsed() < MCP_SHUTDOWN_TIMEOUT, "{BLOCKED}");
@@ -3215,6 +3425,7 @@ mod tests {
             ],
             generation: 0,
             executor_push: None,
+            tools_changed_rx: None,
         };
         let index = Arc::new(ArcSwap::from_pointee(ToolIndex::default()));
         let snapshot = Arc::new(ArcSwap::from_pointee(McpSnapshot::default()));
@@ -3251,6 +3462,7 @@ mod tests {
                 entries: entries.into(),
                 generation: 0,
                 executor_push: None,
+                tools_changed_rx: None,
             },
             Arc::new(ArcSwap::from_pointee(ToolIndex::default())),
             Arc::new(ArcSwap::from_pointee(McpSnapshot::default())),
@@ -3283,6 +3495,8 @@ mod tests {
                 description: name.into(),
                 input_schema: json!({"type": "object"}),
                 audience: ToolAudience::MODEL,
+                always_load: true,
+                deferrable: false,
             })
             .collect();
         let (inner, session) = setup(vec![entry]);

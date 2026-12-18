@@ -6,10 +6,12 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use maki_config::{Config, Effect};
+use maki_config::{Config, Effect, expand_env};
 use serde::{Deserialize, Serialize};
 
+use super::config::{DEFAULT_TIMEOUT_MS, McpConfig, RawTransport};
 use super::error::McpError;
+use super::executor::EXECUTOR_SERVER_NAME;
 
 pub type ModuleSources = BTreeMap<String, String>;
 const MODULE_MAX_DEPTH: usize = 32;
@@ -25,6 +27,72 @@ pub struct ExecutorPush {
     pub trusted: bool,
     pub plugins: Vec<PluginPush>,
     pub lua_modules: ModuleSources,
+    /// stdio MCP servers the executor should spawn as downstream children.
+    /// Environment values are already expanded by the brain.
+    pub mcp_servers: Vec<StdioServerPush>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StdioServerPush {
+    pub name: String,
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub environment: BTreeMap<String, String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_timeout_ms")]
+    pub timeout_ms: u64,
+    #[serde(default)]
+    pub startup_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub always_load: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_timeout_ms() -> u64 {
+    DEFAULT_TIMEOUT_MS
+}
+
+/// Extracts enabled stdio MCP servers from the brain's config for delegation
+/// to the executor. Environment values are expanded here, on the brain, so the
+/// executor does not need the same process environment.
+pub fn build_mcp_servers(config: &McpConfig) -> Result<Vec<StdioServerPush>, McpError> {
+    let mut servers = Vec::new();
+    for (name, raw) in &config.mcp {
+        if name == EXECUTOR_SERVER_NAME {
+            continue;
+        }
+        let RawTransport::Stdio(stdio) = &raw.transport else {
+            continue;
+        };
+        if !raw.enabled {
+            continue;
+        }
+        let mut environment = BTreeMap::new();
+        for (key, value) in &stdio.environment {
+            let expanded = expand_env(value).map_err(|var| {
+                McpError::Config(format!(
+                    "server '{name}' environment '{key}': environment variable '{var}' is unset or empty"
+                ))
+            })?;
+            environment.insert(key.clone(), expanded);
+        }
+        servers.push(StdioServerPush {
+            name: name.clone(),
+            command: stdio.command.clone(),
+            environment,
+            enabled: raw.enabled,
+            timeout_ms: raw.timeout,
+            startup_timeout_ms: raw.startup_timeout,
+            always_load: raw.always_load,
+        });
+    }
+    servers.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(servers)
 }
 
 impl ExecutorPush {
@@ -110,6 +178,7 @@ pub fn build_from(
         trusted,
         plugins: collect_plugins(config_dir)?,
         lua_modules: collect_lua_modules(config_dir)?,
+        mcp_servers: Vec::new(),
     })
 }
 
@@ -364,15 +433,94 @@ mod tests {
         let decoded: ExecutorPush = serde_json::from_value(value.clone()).unwrap();
         assert_eq!(decoded.builtins, push.builtins);
         assert_eq!(decoded.lua_modules, push.lua_modules);
+        assert_eq!(decoded.mcp_servers, push.mcp_servers);
         let mut invalid = value;
         invalid["unexpected"] = true.into();
         assert!(serde_json::from_value::<ExecutorPush>(invalid).is_err());
-        assert!(
-            serde_json::from_value::<ExecutorPush>(serde_json::json!({
-                "mcp_servers": {"child": {"command": ["child"]}}
-            }))
-            .is_err()
+    }
+
+    #[test]
+    fn stdio_server_push_roundtrips() {
+        let push = StdioServerPush {
+            name: "mdb".into(),
+            command: vec!["uvx".into(), "mdb-mcp".into()],
+            environment: BTreeMap::from([("KEY".into(), "value".into())]),
+            enabled: true,
+            timeout_ms: 30_000,
+            startup_timeout_ms: Some(10_000),
+            always_load: false,
+        };
+        let value = serde_json::to_value(&push).unwrap();
+        let decoded: StdioServerPush = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded, push);
+    }
+
+    #[test]
+    fn build_mcp_servers_extracts_only_enabled_stdio() {
+        use super::super::config::{RawServerConfig, RawStdioFields, RawTransport};
+        use std::collections::HashMap;
+
+        let mut mcp = McpConfig::default();
+        mcp.mcp.insert(
+            "enabled-stdio".into(),
+            RawServerConfig {
+                enabled: true,
+                timeout: 5000,
+                startup_timeout: Some(2000),
+                always_load: true,
+                transport: RawTransport::Stdio(RawStdioFields {
+                    command: vec!["run".into()],
+                    environment: HashMap::new(),
+                }),
+            },
         );
+        mcp.mcp.insert(
+            "disabled-stdio".into(),
+            RawServerConfig {
+                enabled: false,
+                timeout: 30_000,
+                startup_timeout: None,
+                always_load: false,
+                transport: RawTransport::Stdio(RawStdioFields {
+                    command: vec!["run".into()],
+                    environment: HashMap::new(),
+                }),
+            },
+        );
+        mcp.mcp.insert(
+            "http-server".into(),
+            RawServerConfig {
+                enabled: true,
+                timeout: 30_000,
+                startup_timeout: None,
+                always_load: false,
+                transport: RawTransport::Http(super::super::config::RawHttpFields {
+                    url: "http://localhost:8080".into(),
+                    headers: HashMap::new(),
+                    oauth: None,
+                    ca_file: None,
+                }),
+            },
+        );
+        mcp.mcp.insert(
+            EXECUTOR_SERVER_NAME.into(),
+            RawServerConfig {
+                enabled: true,
+                timeout: 30_000,
+                startup_timeout: None,
+                always_load: false,
+                transport: RawTransport::Socket {
+                    path: "/tmp/executor.sock".into(),
+                },
+            },
+        );
+
+        let servers = build_mcp_servers(&mcp).unwrap();
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].name, "enabled-stdio");
+        assert_eq!(servers[0].timeout_ms, 5000);
+        assert_eq!(servers[0].startup_timeout_ms, Some(2000));
+        assert!(servers[0].always_load);
     }
 
     #[test]
@@ -419,5 +567,6 @@ mod tests {
         assert!(push.builtins.is_empty());
         assert!(push.plugins.is_empty());
         assert!(push.lua_modules.is_empty());
+        assert!(push.mcp_servers.is_empty());
     }
 }

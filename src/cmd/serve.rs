@@ -12,16 +12,17 @@ use base64::Engine;
 use color_eyre::Result;
 use color_eyre::eyre::{Context, bail};
 use maki_agent::agent::tool_dispatch;
+use maki_agent::mcp::config::{McpConfig, RawServerConfig, RawStdioFields, RawTransport};
 use maki_agent::mcp::executor::{
     CALL_EVENTS_META_KEY, CALL_META_KEY, CALL_ROUTE_META_KEY, CallMetadata, EXECUTOR_PUSH_META_KEY,
     INSTRUCTIONS_META_KEY, TOOL_OUTPUT_NOTIFICATION_METHOD, TOOL_PROGRESS_NOTIFICATION_METHOD,
-    ToolEventCount, ToolOutputParams, ToolProgressParams, WORKSPACE_METHOD, WorkspaceResult,
-    result_meta,
+    ToolEventCount, ToolOutputParams, ToolProgressParams, UPDATE_DOWNSTREAM_METHOD,
+    WORKSPACE_METHOD, WorkspaceResult, result_meta,
 };
-use maki_agent::mcp::push::ExecutorPush;
 #[cfg(test)]
 use maki_agent::mcp::push::{DenyRule, PluginPush};
-use maki_agent::mcp::{self, EXECUTOR_MAX_LINE_BYTES};
+use maki_agent::mcp::push::{ExecutorPush, StdioServerPush};
+use maki_agent::mcp::{self, EXECUTOR_MAX_LINE_BYTES, McpHandle, McpSession};
 use maki_agent::permissions::PermissionManager;
 #[cfg(test)]
 use maki_agent::tools::ToolOutputMode;
@@ -77,6 +78,41 @@ struct Generation {
     cancel: CancelToken,
     cancel_trigger: CancelTrigger,
     _flashes: AbortOnDropHandle<()>,
+    /// Downstream stdio MCP servers spawned by the executor. Behind an RwLock
+    /// so dynamic updates (maki/update_downstream) can hot-swap without
+    /// rebuilding the entire generation.
+    downstream_mcp: tokio::sync::RwLock<Option<McpHandle>>,
+}
+
+/// Builds an McpConfig for the executor's downstream stdio servers from the
+/// pushed server definitions. Environment values are already expanded by the
+/// brain. The downstream manager runs in non-split mode (split_mode=false)
+/// since it is not itself a brain.
+fn build_downstream_config(servers: &[StdioServerPush]) -> McpConfig {
+    let mcp = servers
+        .iter()
+        .map(|server| {
+            let raw = RawServerConfig {
+                enabled: server.enabled,
+                timeout: server.timeout_ms,
+                startup_timeout: server.startup_timeout_ms,
+                always_load: server.always_load,
+                transport: RawTransport::Stdio(RawStdioFields {
+                    command: server.command.clone(),
+                    environment: server
+                        .environment
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect(),
+                }),
+            };
+            (server.name.clone(), raw)
+        })
+        .collect();
+    McpConfig {
+        mcp,
+        ..Default::default()
+    }
 }
 
 struct Executor {
@@ -128,6 +164,11 @@ impl Executor {
         let old = current.take();
         if let Some(old) = &old {
             old.cancel_trigger.handle().fire();
+            // Shut down the old generation's downstream MCP servers.
+            let downstream = old.downstream_mcp.write().await.take();
+            if let Some(handle) = downstream {
+                handle.shutdown().await;
+            }
         }
         drop(old);
 
@@ -197,6 +238,22 @@ impl Executor {
             ..Default::default()
         };
         let (cancel_trigger, generation_cancel) = CancelToken::new();
+
+        // Start downstream stdio MCP servers if any were pushed. Await
+        // readiness so the initialize response only returns once downstream
+        // tools are listed — otherwise the brain's first list_tools races
+        // the async connect and sees an empty tool set.
+        let downstream_mcp = if push.mcp_servers.is_empty() {
+            None
+        } else {
+            let config = build_downstream_config(&push.mcp_servers);
+            let handle = mcp::start_with_config(config, false);
+            if let Some(h) = &handle {
+                h.ready().await;
+            }
+            handle
+        };
+
         Ok(Generation {
             registry,
             host,
@@ -205,6 +262,7 @@ impl Executor {
             cancel: generation_cancel,
             cancel_trigger,
             _flashes: flashes,
+            downstream_mcp: tokio::sync::RwLock::new(downstream_mcp),
         })
     }
 
@@ -212,7 +270,7 @@ impl Executor {
         self.current.read().await.clone()
     }
 
-    fn context(
+    async fn context(
         &self,
         generation: &Generation,
         events: &EventSender,
@@ -245,6 +303,12 @@ impl Executor {
             None,
             Arc::clone(&generation.registry),
         );
+        // Wire downstream MCP tools into dispatch.
+        let downstream = generation.downstream_mcp.read().await;
+        if let Some(handle) = downstream.as_ref() {
+            context.mcp = Some(McpSession::new(handle.clone(), &[]));
+        }
+        drop(downstream);
         context.attach_instructions = false;
         context.output_mode = metadata.output_mode;
         // The session's cwd is the executor workspace, so a relative path in
@@ -273,6 +337,10 @@ impl Executor {
         let old = self.current.write().await.take();
         if let Some(old) = old {
             old.cancel_trigger.handle().fire();
+            let downstream = old.downstream_mcp.write().await.take();
+            if let Some(handle) = downstream {
+                handle.shutdown().await;
+            }
         }
     }
 }
@@ -353,7 +421,13 @@ impl ExecutorHandler {
             }
         };
         let arguments = Value::Object(request.arguments.unwrap_or_default());
-        let known = name != mcp::TOOL_SEARCH_TOOL_NAME && generation.registry.has(&name);
+        let mut known = name != mcp::TOOL_SEARCH_TOOL_NAME && generation.registry.has(&name);
+        if !known {
+            let downstream = generation.downstream_mcp.read().await;
+            if let Some(handle) = downstream.as_ref() {
+                known = handle.resolve(&name).is_some();
+            }
+        }
         if !known {
             return Err(ErrorData::new(
                 ErrorCode::METHOD_NOT_FOUND,
@@ -383,7 +457,8 @@ impl ExecutorHandler {
         let peer = context.peer.clone();
         let ctx = self
             .executor
-            .context(&generation, &event_tx, cancel, metadata, id.clone())?;
+            .context(&generation, &event_tx, cancel, metadata, id.clone())
+            .await?;
         let mut dispatch = Box::pin(tool_dispatch::run(
             id.clone(),
             &name,
@@ -563,12 +638,46 @@ impl ServerHandler for ExecutorHandler {
             tool.meta = Some(
                 maki_agent::mcp::executor::ExecutorToolPolicy {
                     audiences: entry.tool.audience().bits(),
+                    always_load: true,
+                    deferrable: false,
                 }
                 .into_meta()
                 .expect("a bitflag audience always serializes"),
             );
             tools.push(tool);
         }
+
+        // Include downstream stdio MCP server tools.
+        let downstream = generation.downstream_mcp.read().await;
+        if let Some(handle) = downstream.as_ref() {
+            for published in handle.published_tools() {
+                if published.wire_name.is_empty()
+                    || published.wire_name == mcp::TOOL_SEARCH_TOOL_NAME
+                {
+                    continue;
+                }
+                let Value::Object(schema_map) = published.input_schema else {
+                    continue;
+                };
+                let mut tool = rmcp::model::Tool::new(
+                    published.wire_name,
+                    published.description,
+                    Arc::new(schema_map),
+                );
+                tool.meta = Some(
+                    maki_agent::mcp::executor::ExecutorToolPolicy {
+                        audiences: published.audience_bits,
+                        always_load: published.always_load,
+                        deferrable: published.deferrable,
+                    }
+                    .into_meta()
+                    .expect("a bitflag audience always serializes"),
+                );
+                tools.push(tool);
+            }
+        }
+        drop(downstream);
+
         tools.sort_by(|left, right| left.name.cmp(&right.name));
         Ok(ListToolsResult::with_all_items(tools))
     }
@@ -677,29 +786,70 @@ impl ServerHandler for ExecutorHandler {
     async fn on_custom_request(
         &self,
         request: CustomRequest,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CustomResult, ErrorData> {
-        if request.method != WORKSPACE_METHOD {
-            return Err(ErrorData::new(
+        match request.method.as_str() {
+            WORKSPACE_METHOD => {
+                let empty = match request.params {
+                    None | Some(Value::Null) => true,
+                    Some(Value::Object(params)) => params.is_empty(),
+                    _ => false,
+                };
+                if !empty {
+                    return Err(ErrorData::invalid_params(
+                        "maki.workspace expects empty params",
+                        None,
+                    ));
+                }
+                Ok(CustomResult::new(json!(WorkspaceResult {
+                    cwd: self.executor.workspace.to_string_lossy().into_owned(),
+                })))
+            }
+            UPDATE_DOWNSTREAM_METHOD => {
+                let Some(generation) = self.executor.current().await else {
+                    return Err(ErrorData::invalid_request(EXECUTOR_NOT_INITIALIZED, None));
+                };
+                let params: maki_agent::mcp::executor::UpdateDownstreamParams =
+                    serde_json::from_value(request.params.unwrap_or(Value::Null)).map_err(
+                        |error| {
+                            ErrorData::invalid_params(
+                                format!("invalid maki.update_downstream params: {error}"),
+                                None,
+                            )
+                        },
+                    )?;
+
+                // Hot-swap the downstream manager. start_with_config returns
+                // before servers connect; the caller refreshes on the
+                // tools/list_changed notification sent below.
+                let mut downstream = generation.downstream_mcp.write().await;
+                let old = downstream.take();
+                if let Some(handle) = old {
+                    handle.shutdown().await;
+                }
+                let new_handle = if !params.servers.is_empty() {
+                    let config = build_downstream_config(&params.servers);
+                    let handle = mcp::start_with_config(config, false);
+                    *downstream = handle.clone();
+                    handle
+                } else {
+                    None
+                };
+                drop(downstream);
+
+                if let Some(handle) = new_handle {
+                    handle.ready().await;
+                }
+                let _ = context.peer.notify_tool_list_changed().await;
+
+                Ok(CustomResult::new(json!({ "ok": true })))
+            }
+            _ => Err(ErrorData::new(
                 ErrorCode::METHOD_NOT_FOUND,
                 request.method,
                 None,
-            ));
+            )),
         }
-        let empty = match request.params {
-            None | Some(Value::Null) => true,
-            Some(Value::Object(params)) => params.is_empty(),
-            _ => false,
-        };
-        if !empty {
-            return Err(ErrorData::invalid_params(
-                "maki.workspace expects empty params",
-                None,
-            ));
-        }
-        Ok(CustomResult::new(json!(WorkspaceResult {
-            cwd: self.executor.workspace.to_string_lossy().into_owned(),
-        })))
     }
 }
 
@@ -1753,7 +1903,7 @@ maki.api.register_tool({
     }
 
     #[tokio::test]
-    async fn split_startup_rejects_stdio_mcp_before_connecting() {
+    async fn split_startup_delegates_stdio_mcp_to_executor() {
         let _serial = EXECUTOR_TEST_LOCK.lock().await;
         let _home = isolated_home();
         let temp = TempDir::new().unwrap();
@@ -1761,7 +1911,7 @@ maki.api.register_tool({
         fs::create_dir_all(&config_dir).unwrap();
         fs::write(
             config_dir.join("mcp.toml"),
-            "[mcp.zeta]\ncommand = [\"zeta\"]\n[mcp.alpha]\ncommand = [\"alpha\"]\n",
+            "[mcp.zeta]\ncommand = [\"zeta\"]\n[mcp.alpha]\ncommand = [\"alpha\"]\nenabled = false\n",
         )
         .unwrap();
         let config = maki_config::RawConfig::default().into_config(&[]).unwrap();
@@ -1771,20 +1921,19 @@ maki.api.register_tool({
                 .unwrap()
                 .is_none()
         );
-        let error = mcp::split_declaration(
+        let (socket, push) = mcp::split_declaration(
             temp.path(),
             &config,
             &project,
             Some(temp.path().join("executor.sock")),
         )
-        .unwrap_err();
-        let message = error.to_string();
-        assert!(
-            message.contains(
-                "stdio MCP servers are not supported in split mode (alpha, zeta); use HTTP instead"
-            ),
-            "{message}"
-        );
+        .unwrap()
+        .expect("split declaration should succeed");
+        assert!(socket.ends_with("executor.sock"));
+        // Only the enabled stdio server is delegated; the disabled one is not.
+        assert_eq!(push.mcp_servers.len(), 1);
+        assert_eq!(push.mcp_servers[0].name, "zeta");
+        assert_eq!(push.mcp_servers[0].command, vec!["zeta".to_string()]);
     }
 
     #[tokio::test]
@@ -3217,10 +3366,13 @@ maki.api.register_tool({
                 path: socket.to_path_buf(),
             },
         };
-        let handle = mcp::start_with_config(mcp::config::McpConfig {
-            mcp: HashMap::from_iter([(mcp::EXECUTOR_SERVER_NAME.into(), executor_raw)]),
-            ..Default::default()
-        })
+        let handle = mcp::start_with_config(
+            mcp::config::McpConfig {
+                mcp: HashMap::from_iter([(mcp::EXECUTOR_SERVER_NAME.into(), executor_raw)]),
+                ..Default::default()
+            },
+            false,
+        )
         .unwrap();
         handle.ready().await;
         handle
@@ -3735,6 +3887,138 @@ maki.mcp.register_resource({{
         let server = ServerFixture::start(&socket, &workspace).await;
         let _uninitialized = UnixStream::connect(&socket).await.unwrap();
         tokio::task::yield_now().await;
+        server.shutdown().await;
+    }
+
+    /// Writes a minimal stdio MCP server (Python, newline-delimited JSON-RPC)
+    /// that exposes one tool `echo_tool` and returns it from tools/call.
+    fn write_mock_mcp_server(dir: &Path) -> PathBuf {
+        let script = dir.join("mock_mcp_server.py");
+        fs::write(
+            &script,
+            r#"
+import json, sys
+
+TOOL = {
+    "name": "echo_tool",
+    "description": "Echoes the input message back",
+    "inputSchema": {
+        "type": "object",
+        "properties": {"message": {"type": "string"}},
+        "required": ["message"],
+    },
+}
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    method = req.get("method", "")
+    rid = req.get("id")
+    if method == "initialize":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {
+            "protocolVersion": req["params"]["protocolVersion"],
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "mock", "version": "1.0"},
+        }}
+    elif method == "notifications/initialized":
+        continue
+    elif method == "tools/list":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"tools": [TOOL]}}
+    elif method == "tools/call":
+        msg = req["params"]["arguments"].get("message", "")
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {
+            "content": [{"type": "text", "text": f"echo: {msg}"}],
+        }}
+    elif rid is not None:
+        resp = {"jsonrpc": "2.0", "id": rid, "error": {
+            "code": -32601, "message": f"unknown method {method}",
+        }}
+    else:
+        continue
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+        script
+    }
+
+    /// E2E: executor receives a push with a downstream stdio MCP server.
+    /// Immediately after the initialize handshake returns, list_tools must
+    /// include the downstream server's tools — this is the race that sent
+    /// the brain a stale (empty) tool set before build() awaited readiness.
+    #[tokio::test]
+    async fn downstream_stdio_tools_present_immediately_after_handshake() {
+        let _serial = EXECUTOR_TEST_LOCK.lock().await;
+        let _home = isolated_home();
+        let temp = TempDir::new().unwrap();
+        let workspace = temp.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let socket = temp.path().join("executor.sock");
+        let mock_script = write_mock_mcp_server(temp.path());
+
+        let server = ServerFixture::unconfigured(&socket, &workspace);
+
+        let mut push = default_executor_push();
+        push.mcp_servers = vec![maki_agent::mcp::push::StdioServerPush {
+            name: "mock".into(),
+            command: vec!["python3".into(), mock_script.to_string_lossy().into_owned()],
+            environment: Default::default(),
+            enabled: true,
+            timeout_ms: 10_000,
+            startup_timeout_ms: Some(10_000),
+            always_load: true,
+        }];
+
+        // connect_with_push returns after the initialize handshake. If
+        // build() did not await downstream readiness, list_tools below
+        // would race the async connect and see zero downstream tools.
+        let client = TestClient::connect_with_push(&socket, Some(push)).await;
+        let peer = client.peer();
+
+        let tools = timeout(TIMEOUT, peer.list_tools(None))
+            .await
+            .expect("list_tools timed out")
+            .unwrap()
+            .tools;
+        let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
+
+        // Builtin tools are present.
+        for name in EXECUTOR_BUILTINS {
+            assert!(names.contains(name), "missing builtin {name}: {names:?}");
+        }
+        // The downstream mock server's tool is published as mock__echo_tool.
+        assert!(
+            names.contains(&"mock__echo_tool"),
+            "downstream tool missing immediately after handshake: {names:?}"
+        );
+
+        // The downstream tool's metadata carries the push's always_load.
+        let echo = tools.iter().find(|t| t.name == "mock__echo_tool").unwrap();
+        let policy = maki_agent::mcp::executor::ExecutorToolPolicy::from_tool(echo)
+            .unwrap()
+            .expect("downstream tool has ExecutorToolPolicy metadata");
+        assert!(policy.always_load, "always_load should be true from push");
+        assert!(policy.deferrable, "downstream tools are deferrable");
+
+        // Calling the downstream tool routes through the executor.
+        let result = timeout(
+            TIMEOUT,
+            call_tool(&peer, "mock__echo_tool", json!({"message": "hello"})),
+        )
+        .await
+        .expect("call_tool timed out")
+        .unwrap();
+        assert_eq!(result.is_error, Some(false));
+        assert!(
+            tool_text(&result).contains("echo: hello"),
+            "unexpected result: {}",
+            tool_text(&result)
+        );
+
+        client.close().await;
         server.shutdown().await;
     }
 }
